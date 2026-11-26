@@ -4,7 +4,7 @@ A research lab to develop standalone M17 on a Baofeng DM-1701 and host-assisted 
 
 **Live-air testing is underway.** On 425.525 MHz the DM-1701 sent six M17 data frames to the LibreSDR. GNU Radio decoded all 96 expected bytes. The handheld runs the personalized RadioFoundry PTT build. Radioddity V02.03 CSV is its tested stock fallback. [Bench report and measurements](notes/dm1701-m17-first-rf.md).
 
-**Next session on native Linux.** Bring the private transfer archive, replay the known recording, then work toward receiving an SDR-generated burst on the handheld. The handoff includes the package list, qualified SDR images, commands and expected payload hash. [Next-session handoff](notes/next-session.md) · [Development plan](docs/DEVELOPMENT_PLAN.md) · [Lab instructions](AGENTS.md).
+**Native Linux bench ready.** The saved recording replays successfully, and the LibreSDR passed a USB 3 receive benchmark with the included FPGA image. The receive-only DM-1701 candidate and the single-burst SDR script passed offline tests. Handheld RX is not yet verified on hardware. [Bench setup](notes/native-linux-bench.md) · [Next-session handoff](notes/next-session.md) · [Development plan](docs/DEVELOPMENT_PLAN.md) · [Lab instructions](AGENTS.md).
 
 ## Host-only quick start
 

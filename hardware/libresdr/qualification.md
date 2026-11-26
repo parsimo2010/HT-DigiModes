@@ -49,3 +49,7 @@ timeout 30 /usr/libexec/uhd/examples/benchmark_rate --args "$args" --rx_rate 960
 ```
 
 The probe and benchmark both exited 0. Logs are `libresdr_b210.bin.probe.log` and `libresdr_b210.bin.rx.log` in the trial directory. The board marking and physical RF input limit remain unverified.
+
+## Native Linux requalification
+
+The same qualified FPGA bytes passed on the native Ubuntu host. The unit booted at USB 2 and re-enumerated at 5 Gb/s after the FX3 runtime load. See the [native Linux bench](../../notes/native-linux-bench.md) for the exact files, port, and receive result.

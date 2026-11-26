@@ -1,0 +1,1097 @@
+From 1db3b63202306f44fdfa5c22fe230eb6552d093d Mon Sep 17 00:00:00 2001
+From: HT DigiModes Lab <lab@localhost>
+Date: Wed, 25 Nov 2026 18:37:00 -0700
+Subject: [PATCH] Decode M17 data on a receive-only DM-1701 bench image
+
+---
+ Makefile                        |   3 +
+ config/features.mk              |   5 +-
+ core/config.h                   |   3 +
+ core/debuglink/debuglink.h      |   4 +
+ core/debuglink/debuglink_view.c |   8 ++
+ core/m17/m17_frame.c            |  30 ++++--
+ core/m17/m17_frame.h            |   4 +
+ core/m17/m17_pcm.c              |  68 ++++++++++++
+ core/m17/m17_pcm.h              |  19 ++++
+ core/m17/m17_rx.c               | 186 ++++++++++++++++++++++++++++++++
+ core/m17/m17_rx.h               |  26 +++++
+ core/m17/m17_view.c             |  35 ++++++
+ core/radio/radio_sm.c           | 111 +++++++++++++++++--
+ core/radio/radio_sm.h           |   7 +-
+ tests/host/Makefile             |  16 ++-
+ tests/host/m17RxTest.c          | 107 ++++++++++++++++++
+ tests/host/radioCoreTest.c      | 101 ++++++++++++++++-
+ tools/rfoundry_debug.py         |   2 +-
+ 18 files changed, 711 insertions(+), 24 deletions(-)
+ create mode 100644 core/m17/m17_pcm.c
+ create mode 100644 core/m17/m17_pcm.h
+ create mode 100644 core/m17/m17_rx.c
+ create mode 100644 core/m17/m17_rx.h
+ create mode 100644 tests/host/m17RxTest.c
+
+diff --git a/Makefile b/Makefile
+index 54a079a3..1a03cae0 100644
+--- a/Makefile
++++ b/Makefile
+@@ -153,6 +153,9 @@ ifneq ($(CONFIG_AIR),y)
+ APP_SRC += core/fec/conv.c core/fec/golay.c
+ endif
+ endif
++ifeq ($(CONFIG_M17_RX_TEST),y)
++APP_SRC += core/m17/m17_rx.c core/m17/m17_pcm.c
++endif
+ APP_ASM := $(foreach d,$(APP_DIRS),$(sort $(wildcard $(d)/*.S)))
+ # The stub entry without the debug link: its listener uses the debug link's framing (dl_frame.c, no RTOS or board)
+ ifeq ($(CONFIG_STUB_ENTRY)$(CONFIG_DEBUGLINK),yn)
+diff --git a/config/features.mk b/config/features.mk
+index 1be1d631..4947737a 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -339,6 +339,7 @@ CONFIG_AIR_RAW ?= n
+ # Read-only M17 frame generator in the debug view.
+ CONFIG_M17_FRAME_TEST ?= n
+ CONFIG_M17_PTT_TEST ?= n
++CONFIG_M17_RX_TEST ?= n
+ # P25 trunked: the codec of its systems and channels (docs/spec/p25-codeplug.md 3), a control channel decoded and voice
+ # channel grants followed, and where the system allows it registration, voice requests and transmit on the grant
+ # (core/p25/p25_follow.c, docs/spec/p25-trunking.md). Needs P25
+@@ -354,7 +355,7 @@ CONFIG_SATELLITE_TLE ?= $(if $(filter y,$(CONFIG_DEBUGLINK)),y,n)
+ 
+ FEATURES := USB_SERIAL_REQUEST FM SUBTONE DMR DMR_PRIVACY DMR_AES DMR_TALKER_ALIAS DMR_GPS DMR_SMS DMR_TMS DMR_ARS DMR_LRRP DMR_SIGNALING DMR_EMERGENCY DMR_ROAMING DMR_TRUNK DMR_TRUNK_TX DMR_TRUNK_SUPL DMR_TRUNK_GW VOICE_CAPTURE DMR_IP_GATEWAY ZONE_SHARE DMR_UDP_COMPRESS NET_TCP NET_KISS NET_HTTP NET_HTTP_GZIP NET_WEBCTL NET_RADIO_UDP NET_RIGCTL NET_APRSIS NET_USRP MDNS TFTP TFTP_IDDB IDDB_COMPACT DMR_CONTROL_STATION SNMP SFR SFR_DUALPATH_RX SFR_CWID TASK_STACKS \
+ 	USB HOSTLINK USB_NETWORK NET_PPP HOTSPOT HOTSPOT_SPLIT DEBUGLINK CPS_OPENFW CPS_FAST VFO VFO_FM VFO_DMR DIAG BACKLIGHT_TEST FONT_XL FONT_AA FONT_BIG LANG_ES LANG_IT LANG_FR LANG_ZH CJK_GLYPHS LANG_DEFAULT_ES LANG_DEFAULT_IT LANG_DEFAULT_FR LANG_DEFAULT_ZH UI_COLOR UI_SETTINGS SCAN DUAL_WATCH BEEP SIG_TONES FM_TX_TONES DTMF \
+-	RX_EXT VOX REF_TRIM BATTERY_SAVE VIBRATE GPS AUDIO_PROBE STUB_ENTRY NAND_STORAGE CRASH_LOG CRASH_SCREEN CRASH_REPORT WATCHDOG SUPPORT_INFO FAULT_TRACE AM_RX BCAST_FM APRS APRS_AFSK APRS_DMR APRS_RX APRS_IGATE GPS_SKY SATELLITE_TLE KEY_ASSIGN CHANNEL_LIST CHANNEL_EDIT ZONE_EDIT CONTACT_EDIT VOLUME_BAR P25 P25_TRUNK NXDN NXDN_SCRAMBLER AIR_RAW M17_FRAME_TEST M17_PTT_TEST
++	RX_EXT VOX REF_TRIM BATTERY_SAVE VIBRATE GPS AUDIO_PROBE STUB_ENTRY NAND_STORAGE CRASH_LOG CRASH_SCREEN CRASH_REPORT WATCHDOG SUPPORT_INFO FAULT_TRACE AM_RX BCAST_FM APRS APRS_AFSK APRS_DMR APRS_RX APRS_IGATE GPS_SKY SATELLITE_TLE KEY_ASSIGN CHANNEL_LIST CHANNEL_EDIT ZONE_EDIT CONTACT_EDIT VOLUME_BAR P25 P25_TRUNK NXDN NXDN_SCRAMBLER AIR_RAW M17_FRAME_TEST M17_PTT_TEST M17_RX_TEST
+ 
+ # The panel's width in pixels: the display class the board's board.toml names (hardware.gallery = "160x128", the width
+ # first). Empty when it names none, which counts as a narrow panel
+@@ -426,6 +427,8 @@ $(if $(and $(call feature_on,NXDN),$(if $(call feature_on,DMR),,x)),$(error CONF
+ $(if $(and $(call feature_on,AIR_RAW),$(if $(call feature_on,DEBUGLINK),,x)),$(error CONFIG_AIR_RAW=y needs CONFIG_DEBUGLINK=y))
+ $(if $(and $(call feature_on,M17_PTT_TEST),$(if $(and $(call feature_on,AIR),$(call feature_on,VFO_FM),$(call feature_on,DMR)),,x)),$(error M17_PTT_TEST needs the air provider, DMR and FM VFO))
+ $(if $(and $(call feature_on,M17_PTT_TEST),$(call feature_on,AIR_RAW)),$(error M17_PTT_TEST requires AIR_RAW disabled))
++$(if $(and $(call feature_on,M17_RX_TEST),$(if $(and $(filter dm1701,$(BOARD)),$(call feature_on,M17_FRAME_TEST),$(call feature_on,AIR),$(call feature_on,DMR),$(call feature_on,VFO_FM)),,x)),$(error M17_RX_TEST needs BOARD=dm1701, frame test, air, DMR and FM VFO))
++$(if $(and $(call feature_on,M17_RX_TEST),$(or $(call feature_on,AIR_RAW),$(call feature_on,M17_PTT_TEST))),$(error M17_RX_TEST is receive-only and conflicts with AIR_RAW and M17_PTT_TEST))
+ $(if $(and $(call feature_on,M17_FRAME_TEST),$(if $(call feature_on,DEBUGLINK),,x)),$(error CONFIG_M17_FRAME_TEST=y needs CONFIG_DEBUGLINK=y))
+ ifneq ($(call feature_on,DEBUGLINK),)
+   ifeq ($(call feature_on,HOSTLINK),)
+diff --git a/core/config.h b/core/config.h
+index 8cd1060b..d0ac06a4 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -357,6 +357,9 @@
+ #ifndef CONFIG_M17_PTT_TEST
+ #define CONFIG_M17_PTT_TEST 0
+ #endif
++#ifndef CONFIG_M17_RX_TEST
++#define CONFIG_M17_RX_TEST 0
++#endif
+ #ifndef CONFIG_M17_FRAME_TEST
+ #define CONFIG_M17_FRAME_TEST 0
+ #endif
+diff --git a/core/debuglink/debuglink.h b/core/debuglink/debuglink.h
+index f3567b94..225e893d 100644
+--- a/core/debuglink/debuglink.h
++++ b/core/debuglink/debuglink.h
+@@ -61,6 +61,9 @@ enum {
+ 	DL_VIEW_NXDN,		// NXDN on the channel: the call, settings, the provider's fit, engine counters (debuglink_view_nxdn.c)
+ #if CONFIG_M17_FRAME_TEST
+ 	DL_VIEW_M17,
++#endif
++#if CONFIG_M17_RX_TEST
++	DL_VIEW_M17_RX,
+ #endif
+ 	DL_VIEW_COUNT
+ };
+@@ -156,6 +159,7 @@ void debuglink_view_net_svc(dl_text_t *t);
+ // The air section (debuglink_view_air.c): "airq.built=0" / "zs.built=0" without the air queue / zone sharing
+ void debuglink_view_air(dl_text_t *t);
+ void debuglink_view_m17(dl_text_t *t);
++void debuglink_view_m17_rx(dl_text_t *t);
+ // The SNMP agent (debuglink_snmp.c): the snmp section and the SNMP command; without CONFIG_SNMP "snmp.built=0" /
+ // unavailable
+ void debuglink_view_snmp(dl_text_t *t);
+diff --git a/core/debuglink/debuglink_view.c b/core/debuglink/debuglink_view.c
+index ba01ed0c..4b35ee30 100644
+--- a/core/debuglink/debuglink_view.c
++++ b/core/debuglink/debuglink_view.c
+@@ -603,6 +603,9 @@ static const char *const section_names[DL_VIEW_COUNT] = { "core", "channel", "dm
+ #if CONFIG_M17_FRAME_TEST
+ 	"m17",
+ #endif
++#if CONFIG_M17_RX_TEST
++	"m17_rx",
++#endif
+ };
+ 
+ const char *debuglink_view_name(uint8_t section)
+@@ -742,6 +745,11 @@ void debuglink_view_section(uint8_t section, const radio_view_t *v, dl_text_t *t
+ 	case DL_VIEW_M17:
+ 		debuglink_view_m17(t);
+ 		break;
++#endif
++#if CONFIG_M17_RX_TEST
++	case DL_VIEW_M17_RX:
++		debuglink_view_m17_rx(t);
++		break;
+ #endif
+ 	case DL_VIEW_NXDN:
+ 		debuglink_view_nxdn(v, t);
+diff --git a/core/m17/m17_frame.c b/core/m17/m17_frame.c
+index 14be1f65..46de7e61 100644
+--- a/core/m17/m17_frame.c
++++ b/core/m17/m17_frame.c
+@@ -18,13 +18,31 @@ static unsigned bit(const uint8_t *data, unsigned i)
+ 	return (data[i / 8] >> (7 - (i % 8))) & 1u;
+ }
+ 
++unsigned m17_randomizer_bit(unsigned i)
++{
++	return bit(randomizer, i);
++}
++
++bool m17_punctured(unsigned i, bool link)
++{
++	return link ? i % 61 % 4 == 2 : i % 12 == 11;
++}
++
++uint16_t m17_crc16(const uint8_t *data, unsigned n)
++{
++	uint16_t crc = 0xffff;
++	for (unsigned i = 0; i < 8 * n; i++) {
++		unsigned feedback = (crc >> 15) ^ bit(data, i);
++		crc = (uint16_t)((crc << 1) ^ (feedback ? 0x5935 : 0));
++	}
++	return crc;
++}
++
+ // Append the retained bits into a zeroed buffer (after the LICH for a stream).
+ static void puncture(const uint8_t *encoded, unsigned count, uint8_t coded[46], unsigned at, bool link)
+ {
+ 	for (unsigned i = 0; i < count; i++) {
+-		unsigned phase = i % 61;
+-		bool drop = link ? (phase % 4 == 2) : (i % 12 == 11);
+-		if (!drop) {
++		if (!m17_punctured(i, link)) {
+ 			coded[at / 8] |= bit(encoded, i) << (7 - at % 8);
+ 			at++;
+ 		}
+@@ -44,15 +62,11 @@ static void channel_frame(uint16_t sync, const uint8_t coded[46], uint8_t frame[
+ 
+ void m17_link_frame(const uint8_t link[28], uint8_t frame[M17_FRAME_BYTES])
+ {
+-	uint16_t crc = 0xffff;
++	uint16_t crc = m17_crc16(link, 28);
+ 	uint8_t input[31] = {0};  // CRC and four zero tail bits
+ 	uint8_t encoded[61] = {0}, coded[46] = {0};
+ 
+ 	memcpy(input, link, 28);
+-	for (unsigned i = 0; i < 224; i++) {
+-		unsigned feedback = (crc >> 15) ^ bit(link, i);
+-		crc = (uint16_t)((crc << 1) ^ (feedback ? 0x5935 : 0));
+-	}
+ 	input[28] = crc >> 8;
+ 	input[29] = (uint8_t)crc;
+ 	fec_conv_encode(&convolution, input, 244, encoded);
+diff --git a/core/m17/m17_frame.h b/core/m17/m17_frame.h
+index 09fc80a0..ea9d5771 100644
+--- a/core/m17/m17_frame.h
++++ b/core/m17/m17_frame.h
+@@ -11,4 +11,8 @@ void m17_link_frame(const uint8_t link[28], uint8_t frame[M17_FRAME_BYTES]);
+ // Five bytes of the CRC-completed link setup selected by index (0..5).
+ bool m17_stream_frame(const uint8_t fragment[5], uint8_t index, uint16_t number,
+                       const uint8_t payload[16], uint8_t frame[M17_FRAME_BYTES]);
++unsigned m17_randomizer_bit(unsigned i);
++bool m17_punctured(unsigned i, bool link);
++uint16_t m17_crc16(const uint8_t *data, unsigned n);
++
+ #endif
+diff --git a/core/m17/m17_pcm.c b/core/m17/m17_pcm.c
+new file mode 100644
+index 00000000..f216d2c1
+--- /dev/null
++++ b/core/m17/m17_pcm.c
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: MIT
++// Decode both the flat tap and a bounded inverse high-pass hypothesis until the tap is measured.
++#include <limits.h>
++#include <string.h>
++#include "m17_pcm.h"
++
++bool m17_pcm_start(m17_pcm_t *p, uint32_t rate, uint16_t counts_per_khz)
++{
++	memset(p, 0, sizeof(*p));
++	if (rate != M17_PCM_RATE)
++		return false;
++	return air_softmodem_rx_open(&p->modem[0], &m17_rx_profile, rate, counts_per_khz, m17_rx_chunk, &p->frame[0]) &&
++	       air_softmodem_rx_open(&p->modem[1], &m17_rx_profile, rate, 0, m17_rx_chunk, &p->frame[1]);
++}
++
++void m17_pcm_feed(m17_pcm_t *p, int16_t *samples, uint16_t n, uint32_t first_us)
++{
++	if (!n || n > M17_PCM_HALF)
++		return;
++	if (p->samples) {
++		int32_t delta = (int32_t)(first_us - p->next_us);
++		if (delta < -2000 || delta > 2000)
++			p->low_q8 = 0; // don't integrate across a discontinuity
++	}
++	p->next_us = first_us + 125u * n;
++	p->samples += n;
++	air_softmodem_rx(&p->modem[0], samples, n, first_us);
++	for (uint16_t i = 0; i < n; i++) {
++		int32_t x = samples[i];
++		unsigned magnitude = x < 0 ? -x : x;
++		if (magnitude > p->peak)
++			p->peak = magnitude;
++		// y = x + low, low[n] = 0.985 low[n-1] + 0.228 x[n] at 8 kHz.
++		// Q8 state, Q10 coefficients. Clamp the integrator against large DC or noise.
++		p->low_q8 += (x * 233) / 4 - (15 * p->low_q8) / 1024;
++		if (p->low_q8 > INT16_MAX * 256) p->low_q8 = INT16_MAX * 256;
++		if (p->low_q8 < INT16_MIN * 256) p->low_q8 = INT16_MIN * 256;
++		samples[i] = (x + p->low_q8 / 256) / 2;
++	}
++	air_softmodem_rx(&p->modem[1], samples, n, first_us);
++}
++
++static unsigned bit_count(uint32_t mask)
++{
++	unsigned n = 0;
++	for (; mask; mask >>= 1)
++		n += mask & 1;
++	return n;
++}
++
++static unsigned score(const m17_rx_stats_t *s)
++{
++	// Prefer more distinct numbered frames, then bench-payload and link evidence.
++	return bit_count(s->mask) * 64 + bit_count(s->ramp) * 4 + (s->links != 0) * 2 + (s->ends != 0);
++}
++
++void m17_pcm_stats(const m17_pcm_t *p, bool active, m17_rx_stats_t *stats)
++{
++	const m17_rx_stats_t *flat = &p->frame[0].stats, *eq = &p->frame[1].stats;
++	bool equalized = score(eq) > score(flat);
++	*stats = equalized ? *eq : *flat;
++	stats->path = equalized;
++	stats->flat_syncs = flat->syncs;
++	stats->equalized_syncs = eq->syncs;
++	stats->active = active;
++	stats->samples = p->samples;
++	stats->peak = p->peak;
++}
+diff --git a/core/m17/m17_pcm.h b/core/m17/m17_pcm.h
+new file mode 100644
+index 00000000..41bfb532
+--- /dev/null
++++ b/core/m17/m17_pcm.h
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: MIT
++#ifndef M17_PCM_H
++#define M17_PCM_H
++#include "air/air_softmodem.h"
++#include "m17_rx.h"
++
++enum { M17_PCM_RATE = 8000, M17_PCM_HALF = 256 };
++typedef struct {
++	air_softmodem_t modem[2];
++	m17_rx_t frame[2];
++	uint32_t samples, peak, next_us;
++	int32_t low_q8;
++} m17_pcm_t;
++
++bool m17_pcm_start(m17_pcm_t *p, uint32_t rate, uint16_t counts_per_khz);
++// Consumes and reuses the caller-owned PCM block in place.
++void m17_pcm_feed(m17_pcm_t *p, int16_t *samples, uint16_t n, uint32_t first_us);
++void m17_pcm_stats(const m17_pcm_t *p, bool active, m17_rx_stats_t *stats);
++#endif
+diff --git a/core/m17/m17_rx.c b/core/m17/m17_rx.c
+new file mode 100644
+index 00000000..f714e4a7
+--- /dev/null
++++ b/core/m17/m17_rx.c
+@@ -0,0 +1,186 @@
++// SPDX-License-Identifier: MIT
++// M17 plain data stream receiver, derived from the M17 Protocol Specification.
++#include "m17_rx.h"
++#include "m17_frame.h"
++#include "hal_radio.h"
++#include "air/air_syms.h"
++#include "fec/conv.h"
++#include "fec/golay.h"
++#include <string.h>
++
++enum { NONE, LSF, STREAM, END };
++const air_profile_t m17_rx_profile = {
++	.sym_rate = 4800, .levels = 4, .shape = AIR_SHAPE_RRC, .shape_param = 50,
++	.dev_outer_hz = 2400, .timing = AIR_TIMING_CONTINUOUS, .bw = RADIO_BW_12K5,
++	.sync_any_syms = 192, .nsyncs = 4,
++	.sync = {
++		{ .id = LSF, .nsyms = 8, .max_errs = 1, .syms = {0x55, 0xf7} },
++		{ .id = STREAM, .nsyms = 8, .max_errs = 1, .syms = {0xff, 0x5d} },
++		{ .id = END, .nsyms = 16, .max_errs = 1, .syms = {0x55, 0x5d, 0x55, 0x5d} },
++		{ .id = END, .nsyms = 16, .max_errs = 1, .syms = {0xff, 0xf7, 0xff, 0xf7} },
++	},
++};
++
++static const fec_conv_code_t convolution = {0x19, 0x17};
++
++static void unchannel(const int8_t frame[192], bool inverted, int8_t out[368])
++{
++	for (unsigned i = 0; i < 368; i++) {
++		int level = frame[8 + i / 2];
++		if (inverted)
++			level = -level;
++		int magnitude = level < 0 ? -level : level;
++		int soft = i % 2 ? magnitude - 64 : -level;
++		if (soft > 127) soft = 127;
++		if (soft < -127) soft = -127;
++		unsigned j = (45u * i + 92u * i * i) % 368;
++		out[j] = m17_randomizer_bit(i) ? -soft : soft;
++	}
++}
++
++// Expand into the same buffer, backwards so unread bits cannot be overwritten.
++static int viterbi(int8_t *soft, uint16_t *decisions, bool link, uint8_t *bytes)
++{
++	unsigned n = link ? 244 : 148;
++	unsigned coded = link ? 368 : 272;
++	for (unsigned i = 2 * n; i-- > 0;)
++		soft[i] = m17_punctured(i, link) ? 0 : soft[--coded];
++	return fec_conv_decode(&convolution, soft, n, decisions, bytes);
++}
++
++static bool read_link(m17_rx_t *rx)
++{
++	int8_t coded[488];
++	uint16_t decisions[244];
++	uint8_t bytes[31] = {0};
++	bool inverted = rx->kind == STREAM;
++	unchannel(rx->frame, inverted, coded);
++	// This bench receiver intentionally accepts only plain data streams (TYPE 0003).
++	if (viterbi(coded, decisions, true, bytes) > 45 || bytes[12] != 0 || bytes[13] != 3 ||
++	    m17_crc16(bytes, 28) != (uint16_t)((bytes[28] << 8) | bytes[29]))
++		return false;
++	memcpy(rx->link, bytes, sizeof(rx->link));
++	rx->inverted = inverted;
++	rx->linked = true;
++	rx->stats.links++;
++	rx->stats.mask = rx->stats.ramp = rx->stats.frames = rx->stats.ends = 0;
++	memset(rx->stats.payload, 0, sizeof(rx->stats.payload));
++	return true;
++}
++
++static bool read_stream(m17_rx_t *rx)
++{
++	int8_t coded[96 + 296];
++	uint16_t decisions[148];
++	uint8_t bytes[19] = {0}, lich[6] = {0};
++	unchannel(rx->frame, rx->inverted, coded);
++	for (unsigned word = 0; word < 4; word++) {
++		uint32_t cw = 0;
++		uint16_t decoded;
++		for (unsigned i = 0; i < 24; i++)
++			cw = (cw << 1) | (coded[24 * word + i] > 0);
++		if (fec_golay24_decode(cw, &decoded) < 0)
++			return false;
++		unsigned at = 3 * (word / 2);
++		if (word % 2) {
++			lich[at + 1] |= decoded >> 8;
++			lich[at + 2] = (uint8_t)decoded;
++		} else {
++			lich[at] = decoded >> 4;
++			lich[at + 1] = (uint8_t)(decoded << 4);
++		}
++	}
++	unsigned fragment = lich[5] >> 5;
++	if (fragment >= 6 || (lich[5] & 31) || memcmp(lich, rx->link + 5 * fragment, 5) != 0 ||
++	    viterbi(coded + 96, decisions, false, bytes) > 32)
++		return false;
++	unsigned num = ((bytes[0] & 0x7f) << 8) | bytes[1];
++	rx->stats.frames++;
++	if (num < M17_RX_SLOTS) {
++		bool ramp = true;
++		for (unsigned i = 0; i < M17_RX_BYTES; i++)
++			if (bytes[2 + i] != i)
++				ramp = false;
++		memcpy(rx->stats.payload[num], bytes + 2, M17_RX_BYTES);
++		rx->stats.mask |= 1u << num;
++		if (ramp)
++			rx->stats.ramp |= 1u << num;
++		else
++			rx->stats.ramp &= ~(1u << num);
++	}
++	if (bytes[0] & 0x80) {
++		rx->stats.ends++;
++		rx->linked = false;
++	}
++	return true;
++}
++
++void m17_rx_chunk(const air_chunk_t *c, void *ctx)
++{
++	m17_rx_t *rx = ctx;
++	if (c->flags & AIR_CHUNK_GAP) {
++		rx->kind = NONE;
++		rx->linked = false;
++		rx->stats.gaps++;
++	}
++	if (c->flags & AIR_CHUNK_NO_SIGNAL)
++		return;
++	for (unsigned i = 0; i < c->nsyms; i++) {
++		if (rx->kind == NONE && (int)i == c->sync_at) {
++			if (c->sync_id == END) {
++				if (rx->linked)
++					rx->stats.ends++;
++				rx->linked = false;
++			} else if (c->sync_id == LSF || c->sync_id == STREAM) {
++				rx->kind = c->sync_id;
++				rx->used = 0;
++				rx->stats.syncs++;
++			}
++		}
++		if (rx->kind == NONE)
++			continue;
++		rx->frame[rx->used++] = c->soft ? c->soft[i] : air_sym_level(air_sym_get(c->hard, i)) * 32;
++		if (rx->used != 192)
++			continue;
++		if (rx->linked && rx->kind == (rx->inverted ? LSF : STREAM)) {
++			if (!read_stream(rx)) {
++				rx->stats.rejects++;
++				// A new LSF may be inverted relative to the previous burst.
++				(void)read_link(rx);
++			}
++		} else if (!read_link(rx)) {
++			rx->stats.link_rejects++;
++		}
++		rx->kind = NONE;
++	}
++}
++
++// Radio task owns the decoder. Expose a coherent, non-blocking snapshot to the debug task.
++enum { WORDS = sizeof(m17_rx_stats_t) / sizeof(uint32_t) };
++_Static_assert(sizeof(m17_rx_stats_t) % sizeof(uint32_t) == 0, "snapshot words");
++static uint32_t published[WORDS], generation;
++
++void m17_rx_publish(const m17_rx_stats_t *stats)
++{
++	uint32_t words[WORDS];
++	memcpy(words, stats, sizeof(words));
++	__atomic_add_fetch(&generation, 1, __ATOMIC_SEQ_CST);
++	for (unsigned i = 0; i < WORDS; i++)
++		__atomic_store_n(&published[i], words[i], __ATOMIC_RELAXED);
++	__atomic_add_fetch(&generation, 1, __ATOMIC_SEQ_CST);
++}
++
++bool m17_rx_snapshot(m17_rx_stats_t *stats)
++{
++	uint32_t words[WORDS];
++	uint32_t before = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
++	if (before & 1)
++		return false;
++	for (unsigned i = 0; i < WORDS; i++)
++		words[i] = __atomic_load_n(&published[i], __ATOMIC_RELAXED);
++	__atomic_thread_fence(__ATOMIC_ACQUIRE);
++	if (before != __atomic_load_n(&generation, __ATOMIC_RELAXED))
++		return false;
++	memcpy(stats, words, sizeof(words));
++	return true;
++}
+diff --git a/core/m17/m17_rx.h b/core/m17/m17_rx.h
+new file mode 100644
+index 00000000..876e76f7
+--- /dev/null
++++ b/core/m17/m17_rx.h
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: MIT
++#ifndef M17_RX_H
++#define M17_RX_H
++#include "hal_air.h"
++
++enum { M17_RX_SLOTS = 6, M17_RX_BYTES = 16 };
++typedef struct {
++	uint32_t active, samples, peak, gaps, syncs, links, link_rejects, frames, rejects, ends, mask, ramp;
++	uint32_t path, flat_syncs, equalized_syncs;
++	uint8_t payload[M17_RX_SLOTS][M17_RX_BYTES];
++} m17_rx_stats_t;
++
++typedef struct {
++	m17_rx_stats_t stats;
++	uint8_t link[30];
++	int8_t frame[192];
++	uint16_t used;
++	uint8_t kind;
++	bool linked, inverted;
++} m17_rx_t;
++
++extern const air_profile_t m17_rx_profile;
++void m17_rx_chunk(const air_chunk_t *c, void *ctx);
++void m17_rx_publish(const m17_rx_stats_t *stats);
++bool m17_rx_snapshot(m17_rx_stats_t *stats);
++#endif
+diff --git a/core/m17/m17_view.c b/core/m17/m17_view.c
+index bf409566..759eb711 100644
+--- a/core/m17/m17_view.c
++++ b/core/m17/m17_view.c
+@@ -27,3 +27,38 @@ void debuglink_view_m17(dl_text_t *t)
+ 	m17_stream_frame(link, 0, 0, payload, frame);
+ 	show_frame(t, "m17.stream0", frame);
+ }
++
++#include "config.h"
++#if CONFIG_M17_RX_TEST
++#include "m17_rx.h"
++
++void debuglink_view_m17_rx(dl_text_t *t)
++{
++	m17_rx_stats_t st;
++	if (!m17_rx_snapshot(&st)) {
++		dl_text(t, "m17_rx.busy=1\n");
++		return;
++	}
++	dl_text(t, "m17_rx.active=%u\nm17_rx.samples=%u\nm17_rx.peak=%u\nm17_rx.gaps=%u\n"
++	           "m17_rx.syncs=%u\nm17_rx.links=%u\nm17_rx.link_rejects=%u\n",
++	        (unsigned)st.active, (unsigned)st.samples, (unsigned)st.peak, (unsigned)st.gaps,
++	        (unsigned)st.syncs, (unsigned)st.links, (unsigned)st.link_rejects);
++	dl_text(t, "m17_rx.frames=%u\nm17_rx.rejects=%u\nm17_rx.ends=%u\nm17_rx.mask=%02x\nm17_rx.ramp=%02x\n",
++	        (unsigned)st.frames, (unsigned)st.rejects, (unsigned)st.ends,
++	        (unsigned)st.mask, (unsigned)st.ramp);
++	dl_text(t, "m17_rx.path=%s\nm17_rx.flat_syncs=%u\nm17_rx.equalized_syncs=%u\n",
++	        st.path ? "equalized" : "flat", (unsigned)st.flat_syncs, (unsigned)st.equalized_syncs);
++	static const char hex[] = "0123456789abcdef";
++	for (unsigned i = 0; i < M17_RX_SLOTS; i++) {
++		if (!(st.mask & (1u << i)))
++			continue;
++		char line[2 * M17_RX_BYTES + 1];
++		for (unsigned j = 0; j < M17_RX_BYTES; j++) {
++			line[2 * j] = hex[st.payload[i][j] >> 4];
++			line[2 * j + 1] = hex[st.payload[i][j] & 15];
++		}
++		line[sizeof(line) - 1] = 0;
++		dl_text(t, "m17_rx.frame%u=%s\n", i, line);
++	}
++}
++#endif
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index ff15a813..59f22c86 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -11,10 +11,15 @@
+ #include "settings/settings.h"
+ #include "config.h"
+ #include "hal_dtmf.h"
+-#if CONFIG_M17_PTT_TEST
++#if CONFIG_M17_PTT_TEST || CONFIG_M17_RX_TEST
+ #include "input/input.h"
++#endif
++#if CONFIG_M17_PTT_TEST
+ #include "m17/m17_test_vector.h"
+ #endif
++#if CONFIG_M17_RX_TEST
++#include "m17/m17_pcm.h"
++#endif
+ #include "codeplug/codeplug_modes.h"	// channel kinds (docs/spec/channel-modes.md): parked channels, in every build
+ #include "codeplug/codeplug_tag.h"	// CODEPLUG_SYSTEM_NONE
+ #if CONFIG_ZONE_WRITE
+@@ -1458,7 +1463,7 @@ static bool sfr_repeats_now(void)
+ // can't key there would
+ static bool tx_held(const radio_sm_t *sm)
+ {
+-	return sm->set.tx_inhibit || (board_hwopt_pending() != NULL) || (sm->batt.level == BATT_CRITICAL);
++	return CONFIG_M17_RX_TEST || sm->set.tx_inhibit || (board_hwopt_pending() != NULL) || (sm->batt.level == BATT_CRITICAL);
+ }
+ 
+ static bool key_tx(const radio_sm_t *sm, uint32_t hz, radio_bw_t bw, uint8_t power, const subtone_t *tone)
+@@ -1484,7 +1489,7 @@ static uint8_t tx_check(const radio_sm_t *sm)
+ 	const channel_t *ch = &sm->view.ch;
+ 	// A trunked channel's frequencies are the system's: checked when it keys (p25t_tick, p25t_burst)
+ 	bool trunk = ch->kind == CODEPLUG_KIND_P25_TRUNK;
+-	if (sm->set.tx_inhibit || (!trunk && !tx_limit_allows(ch->tx_hz))) {
++	if (CONFIG_M17_RX_TEST || sm->set.tx_inhibit || (!trunk && !tx_limit_allows(ch->tx_hz))) {
+ 		return TXDENY_INHIBIT;		// the test TX limit denies PTT as the inhibit does
+ 	}
+ #if CONFIG_AM_RX
+@@ -7468,7 +7473,7 @@ static void hotspot_leave(radio_sm_t *sm, uint32_t now_ms)
+ }
+ #endif
+ 
+-#if CONFIG_AIR_RAW || CONFIG_M17_PTT_TEST
++#if CONFIG_AIR_RAW || CONFIG_M17_PTT_TEST || CONFIG_M17_RX_TEST
+ // --- The debug link's air interface bench (debuglink_air.h): it takes the modem as a hotspot does, and keys only
+ // through here ---
+ 
+@@ -7531,6 +7536,7 @@ static void bench_leave(radio_sm_t *sm, uint32_t now_ms)
+ 	tune(sm, now_ms);	// the channel again: DMR or P25 take the modem back
+ }
+ 
++#if CONFIG_AIR_RAW || CONFIG_M17_PTT_TEST
+ // The core's transmit checks, the transmitter on the channel's TX frequency at the lowest power, then the provider's
+ // tx_begin (the bench queued its first chunk). Off again after max_ms at most, or at the channel's time-out
+ static void bench_key(radio_sm_t *sm, uint16_t max_ms, uint32_t now_ms)
+@@ -7572,14 +7578,10 @@ static void bench_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	}
+ }
+ #endif
++#endif
+ 
+-#if CONFIG_M17_PTT_TEST
+-static const air_profile_t m17_profile = {
+-	.sym_rate = 4800, .levels = 4, .shape = AIR_SHAPE_RRC, .shape_param = 50,
+-	.dev_outer_hz = 2400, .timing = AIR_TIMING_CONTINUOUS, .bw = RADIO_BW_12K5, .idle = 0x77,
+-};
+-
+-enum { M17_PTT = 1, M17_ARM = 2, M17_CAP_MS = 650 };
++#if CONFIG_M17_PTT_TEST || CONFIG_M17_RX_TEST
++enum { M17_PTT = 1, M17_ARM = 2 };
+ 
+ // Read the physical contacts before key injection or user remapping.
+ static unsigned m17_keys(void)
+@@ -7604,6 +7606,15 @@ static bool m17_vfo(const radio_sm_t *sm)
+ 	       sm->view.scan == 0 && !sm->hotspot;
+ }
+ 
++#endif
++
++#if CONFIG_M17_PTT_TEST
++static const air_profile_t m17_profile = {
++	.sym_rate = 4800, .levels = 4, .shape = AIR_SHAPE_RRC, .shape_param = 50,
++	.dev_outer_hz = 2400, .timing = AIR_TIMING_CONTINUOUS, .bw = RADIO_BW_12K5, .idle = 0x77,
++};
++enum { M17_CAP_MS = 650 };
++
+ static void m17_event(const air_event_t *ev, void *ctx)
+ {
+ 	radio_sm_t *sm = ctx;
+@@ -7678,6 +7689,67 @@ static void m17_tick(radio_sm_t *sm, uint32_t now_ms)
+ }
+ #endif
+ 
++#if CONFIG_M17_RX_TEST
++static m17_pcm_t m17_receiver;
++
++static void m17_rx_report(bool active)
++{
++	m17_rx_stats_t stats;
++	m17_pcm_stats(&m17_receiver, active, &stats);
++	m17_rx_publish(&stats);
++}
++
++static void m17_rx_close(radio_sm_t *sm, uint32_t now_ms)
++{
++	board.baseband->rx_stop();
++	sm->m17_rx_open = false;
++	m17_rx_report(false);
++	bench_leave(sm, now_ms);
++}
++
++static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
++{
++	enum { WINDOW_MS = 15000, MAX_HALVES_PER_TICK = 3 };
++	const hal_baseband_t *bb = board.baseband;
++	unsigned keys = m17_keys();
++	if (keys == 0)
++		sm->m17_rx_wait_release = false;
++	if (sm->m17_rx_open &&
++	    (keys != M17_ARM || !m17_vfo(sm) || (uint32_t)(now_ms - sm->m17_rx_start_ms) >= WINDOW_MS)) {
++		m17_rx_close(sm, now_ms);
++		sm->m17_rx_wait_release = keys != 0;
++	}
++	if (!sm->m17_rx_open) {
++		if (sm->m17_rx_wait_release || keys != M17_ARM || !m17_vfo(sm) || sm->air_bench || bb == NULL ||
++		    !bb->rx_time_us || !bb->rx_stop || !air_softmodem_rx_fit(&m17_rx_profile, bb))
++			return;
++		sm->m17_rx_wait_release = true;
++		activity(sm, now_ms);
++		bench_enter(sm, now_ms);
++		if (!sm->air_bench)
++			return;
++		if (!m17_pcm_start(&m17_receiver, bb->rx_rate_hz, bb->rx_counts_per_khz) || !bb->rx_start()) {
++			m17_rx_report(false);
++			bench_leave(sm, now_ms);
++			return;
++		}
++		sm->m17_rx_open = true;
++		sm->m17_rx_start_ms = now_ms;
++		m17_rx_report(true);
++	}
++	int16_t pcm[M17_PCM_HALF];
++	for (unsigned batch = 0; batch < MAX_HALVES_PER_TICK; batch++) {
++		uint16_t n = bb->rx_read(pcm, M17_PCM_HALF);
++		if (!n)
++			break;
++		// Read the time after the copy so the first block uses the newly established sample clock.
++		uint32_t t = bb->rx_time_us() - n * (1000000u / bb->rx_rate_hz);
++		m17_pcm_feed(&m17_receiver, pcm, n, t);
++		m17_rx_report(true);
++	}
++}
++#endif
++
+ // --- Settings: what the radio was set to, back at power-on (core/settings), and saved when it changes ---
+ 
+ // The radio's own DMR ID, the codeplug's (set on the radio in Settings > My radio, which writes the codeplug). Taken
+@@ -9178,6 +9250,14 @@ static void bench_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_m
+ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ {
+ 	sm->led_now = now_ms;
++#if CONFIG_M17_RX_TEST
++	if (req->type == RREQ_MONITOR && m17_vfo(sm))
++		return; // Physical SK1 owns the receive window; no speaker monitor here.
++	if (sm->m17_rx_open) {
++		sm->m17_rx_wait_release = true;
++		m17_rx_close(sm, now_ms);
++	}
++#endif
+ #if CONFIG_M17_PTT_TEST
+ 	if (req->type == RREQ_PTT) {
+ 		m17_press(sm, req->arg, now_ms);
+@@ -9732,6 +9812,10 @@ static int16_t rssi_held(radio_sm_t *sm, int16_t rssi_dbm)
+ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	radio_status_t st;
++#if CONFIG_M17_RX_TEST
++	if (sm->m17_rx_open)
++		return;
++#endif
+ #if CONFIG_M17_PTT_TEST
+ 	if (sm->m17_open)
+ 		return;
+@@ -10066,6 +10150,11 @@ static void t3_kv_retry(radio_sm_t *sm)
+ 
+ void radio_sm_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
++#if CONFIG_M17_RX_TEST
++	m17_rx_tick(sm, now_ms);
++	if (sm->m17_rx_open)
++		return;
++#endif
+ #if CONFIG_M17_PTT_TEST
+ 	m17_tick(sm, now_ms);
+ 	if (sm->m17_open)
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 09b02eec..69681ba1 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -355,7 +355,12 @@ typedef struct {
+ 	bool m17_stop;			// modem callback -> radio task, atomic
+ 	uint16_t m17_offset;		// bytes accepted by the modem queue
+ #endif
+-#if CONFIG_AIR_RAW || CONFIG_M17_PTT_TEST
++#if CONFIG_M17_RX_TEST
++	bool m17_rx_open;
++	bool m17_rx_wait_release;
++	uint32_t m17_rx_start_ms;
++#endif
++#if CONFIG_AIR_RAW || CONFIG_M17_PTT_TEST || CONFIG_M17_RX_TEST
+ 	bool air_bench;			// the debug link's air interface bench has the modem (RREQ_AIR_BENCH)
+ 	bool bench_keyed;		// ... and the transmitter keyed for it (RREQ_AIR_TX)
+ 	uint16_t bench_max_ms;		// its cap
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 209cd52f..9a5270bd 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -242,8 +242,14 @@ M17_SOURCES := $(CORE)/m17/m17_frame.c $(CORE)/m17/m17_view.c $(CORE)/fec/conv.c
+ m17FrameTest: m17FrameTest.c $(M17_SOURCES) $(CORE)/m17/m17_frame.h $(CORE)/fec/conv.h $(CORE)/fec/golay.h $(CORE)/debuglink/dl_fmt.h
+ 	$(CC) $(CFLAGS) -o $@ m17FrameTest.c $(M17_SOURCES)
+ 
++TESTS += m17RxTest
++M17_RX_SOURCES := $(M17_SOURCES) $(CORE)/m17/m17_rx.c $(CORE)/m17/m17_pcm.c $(CORE)/air/air_softmodem.c
++m17RxTest: m17RxTest.c $(M17_RX_SOURCES) $(CORE)/m17/m17_rx.h $(CORE)/m17/m17_pcm.h
++	$(CC) $(CFLAGS) $(CORE_HAL) -o $@ m17RxTest.c $(M17_RX_SOURCES)
++
+ run: $(TESTS)
+ 	./m17FrameTest
++	./m17RxTest
+ 	./dmrFecTest
+ 	./dmrSoftBptcTest
+ 	./dmrSoftCombTest
+@@ -353,6 +359,13 @@ radioCoreTestM17: $(RCP25) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/m17/
+ 	$(CC) $(CFLAGS) $(CORE_HAL) -I. -DDMR_RX_TRACE=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_SFR=1 -DCONFIG_APRS=0 \
+ 		-DCONFIG_P25=1 -DCONFIG_M17_PTT_TEST=1 -DCONFIG_SATELLITE_TLE=1 -DHAL_VOCODER_LEND_BYTES=0x4000 -o $@ $(RCP25) -lm
+ 
++# A receive-only window takes the sample tap, rather than the TX provider.
++TESTS += radioCoreTestM17Rx
++M17_RX_CORE := $(sort $(RCP25) $(M17_RX_SOURCES))
++radioCoreTestM17Rx: $(M17_RX_CORE) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/m17/*.h)
++	$(CC) $(CFLAGS) $(CORE_HAL) -I. -DDMR_RX_TRACE=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_SFR=1 -DCONFIG_APRS=0 \
++		-DCONFIG_P25=1 -DCONFIG_M17_RX_TEST=1 -DCONFIG_SATELLITE_TLE=1 -DHAL_VOCODER_LEND_BYTES=0x4000 -o $@ $(M17_RX_CORE) -lm
++
+ # The same with P25 trunking (CONFIG_P25_TRUNK): a trunked site on the fake air, the follower in the radio core
+ TESTS   += radioCoreTestP25T
+ RCP25T  := $(RCP25) $(CORE)/p25/p25_tsbk.c $(CORE)/p25/p25_follow.c
+@@ -506,11 +519,12 @@ boardBandTest: boardBandTest.c $(ROOT)/hal/board.h
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -o $@ boardBandTest.c
+ 
+ run: run-core
+-run-core: radioCoreTestM17 radioCoreTest radioCoreTestNoVfoDmr radioCoreTestP25 radioCoreTestP25T radioCoreTestNxdn radioCoreTestP25Nxdn radioCoreTestAprs radioCoreTestAprsDmr radioFeaturesTest radioFeaturesTestNoDual roamTest radioListenBandsTest inputTest switchFollowTest aprsRadioTest quadratureTest serialmicTest miclevelTest resampleTest \
++run-core: radioCoreTestM17Rx radioCoreTestM17 radioCoreTest radioCoreTestNoVfoDmr radioCoreTestP25 radioCoreTestP25T radioCoreTestNxdn radioCoreTestP25Nxdn radioCoreTestAprs radioCoreTestAprsDmr radioFeaturesTest radioFeaturesTestNoDual roamTest radioListenBandsTest inputTest switchFollowTest aprsRadioTest quadratureTest serialmicTest miclevelTest resampleTest \
+           rx2LinkTest keyassignTest powerSwitchTest powerKeyTest boardBandTest batteryTest
+ 	./aprsRadioTest
+ 	./radioCoreTest
+ 	./radioCoreTestM17
++	./radioCoreTestM17Rx
+ 	./radioCoreTestNoVfoDmr
+ 	./radioCoreTestP25
+ 	./radioCoreTestNxdn
+diff --git a/tests/host/m17RxTest.c b/tests/host/m17RxTest.c
+new file mode 100644
+index 00000000..dbdb6b25
+--- /dev/null
++++ b/tests/host/m17RxTest.c
+@@ -0,0 +1,107 @@
++// SPDX-License-Identifier: MIT
++// Feed the same 8 kHz discriminator input the DM-1701 sees, with no radio.
++#include "m17/m17_rx.h"
++#include "m17/m17_frame.h"
++#include "m17/m17_pcm.h"
++#include "air/air_syms.h"
++#include <stdio.h>
++#include <string.h>
++
++static bool pass(const m17_rx_t *rx)
++{
++	return rx->stats.links == 1 && rx->stats.frames == 6 &&
++	       rx->stats.ends == 1 && rx->stats.mask == 63 && rx->stats.ramp == 63;
++}
++
++static void print(const m17_rx_t *rx)
++{
++	const m17_rx_stats_t *s = &rx->stats;
++	printf("samples=%u gaps=%u syncs=%u lsf=%u lsf_reject=%u frames=%u reject=%u end=%u mask=%02x ramp=%02x\n",
++	       s->samples, s->gaps, s->syncs, s->links, s->link_rejects, s->frames, s->rejects, s->ends,
++	       s->mask, s->ramp);
++}
++
++static void chunks(m17_rx_t *rx, const uint8_t *frame, bool inv, bool gap)
++{
++	int8_t soft[53];
++	for (unsigned at = 0; at < 192;) {
++		unsigned n = at + sizeof(soft) <= 192 ? sizeof(soft) : 192 - at;
++		for (unsigned i = 0; i < n; i++)
++			soft[i] = air_sym_level(air_sym_get(frame, at + i)) * (inv ? -32 : 32);
++		uint8_t id = (frame[0] == 0x55) != inv ? 1 : 2;
++		air_chunk_t c = { .nsyms = n, .sync_at = at ? -1 : 0, .sync_id = id,
++		                  .flags = gap && at == 0 ? AIR_CHUNK_GAP : 0, .soft = soft };
++		m17_rx_chunk(&c, rx);
++		at += n;
++	}
++}
++
++static bool symbols(bool invert)
++{
++	m17_rx_t rx = {0};
++	uint8_t link[30] = {0xff,0xff,0xff,0xff,0xff,0xff, 0,0,0x1f,0x24,0x5d,0x51, 0,3};
++	uint8_t frame[48], payload[16];
++	for (unsigned i = 0; i < sizeof payload; i++)
++		payload[i] = i;
++	uint16_t crc = m17_crc16(link, 28);
++	link[28] = crc >> 8;
++	link[29] = (uint8_t)crc;
++	// A stream frame alone must not be accepted, or survive a sample gap after a valid link.
++	m17_stream_frame(link, 0, 0, payload, frame);
++	chunks(&rx, frame, invert, false);
++	if (rx.stats.links || rx.stats.frames)
++		return false;
++	m17_link_frame(link, frame);
++	chunks(&rx, frame, invert, false);
++	m17_stream_frame(link, 0, 0, payload, frame);
++	chunks(&rx, frame, invert, true);
++	if (rx.stats.links != 1 || rx.stats.frames)
++		return false;
++	memset(&rx, 0, sizeof(rx));
++	m17_link_frame(link, frame);
++	chunks(&rx, frame, invert, false);
++	// Valid FEC for an unrelated LICH isn't valid evidence of this link's stream.
++	uint8_t wrong[5] = {0};
++	m17_stream_frame(wrong, 0, 0, payload, frame);
++	chunks(&rx, frame, invert, false);
++	if (rx.stats.frames || rx.stats.rejects != 1)
++		return false;
++	for (unsigned i = 0; i < 6; i++) {
++		m17_stream_frame(link + 5 * i, i, i == 5 ? 0x8005 : i, payload, frame);
++		frame[10] ^= 0x40; // one symbol bit error is recoverable
++		chunks(&rx, frame, invert, false);
++	}
++	print(&rx);
++	return pass(&rx);
++}
++
++static bool pcm(const char *filename)
++{
++	FILE *file = fopen(filename, "rb");
++	if (!file)
++		return false;
++	int16_t samples[256];
++	m17_rx_t rx = {0};
++	m17_pcm_t input;
++	if (!m17_pcm_start(&input, 8000, 0)) {
++		fclose(file);
++		return false;
++	}
++	size_t n;
++	while ((n = fread(samples, sizeof(samples[0]), sizeof(samples)/sizeof(samples[0]), file)) != 0) {
++		m17_pcm_feed(&input, samples, n, input.samples * 125u);
++	}
++	bool good = !ferror(file);
++	fclose(file);
++	m17_pcm_stats(&input, false, &rx.stats);
++	printf("path=%s ", rx.stats.path ? "equalized" : "flat");
++	print(&rx);
++	return good && pass(&rx);
++}
++
++int main(int argc, char **argv)
++{
++	if (argc == 2)
++		return pcm(argv[1]) ? 0 : 1;
++	return argc == 1 && symbols(false) && symbols(true) ? 0 : 1;
++}
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 010e9055..b9ad6d67 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -241,7 +241,7 @@ static bool rx_ext_on;
+ static const char *const power_names[] = { "L", "M", "H" };
+ // Keys: only what the side key glue (ui_svc_storage.c) needs, two side keys and an arrow programmable on Home
+ static const keymap_entry_t keymap[] = {
+-	#if CONFIG_M17_PTT_TEST
++	#if CONFIG_M17_PTT_TEST || CONFIG_M17_RX_TEST
+ 	{ 0, ACT_PTT, ACT_PTT, true, false, 0 },
+ #else
+ 	{ 0, ACT_SELECT, ACT_SELECT, false, false, 0 },
+@@ -488,6 +488,33 @@ static void air_step(void);	// with the far radio's engine, below
+ static bool far_on_air(void) { return false; }
+ #endif
+ 
++#if CONFIG_M17_RX_TEST
++#include "m17/m17_rx.h"
++static bool tap_enabled, tap_ok = true;
++static unsigned tap_starts, tap_stops, tap_samples;
++static bool rx_tap_start(void)
++{
++	tap_starts++;
++	tap_samples = 0;
++	return tap_enabled = tap_ok;
++}
++static void rx_tap_stop(void) { tap_enabled = false; tap_stops++; }
++static uint16_t rx_tap_read(int16_t *buf, uint16_t max)
++{
++	if (!tap_enabled || tap_samples || max < 128)
++		return 0;
++	for (unsigned i = 0; i < 128; i++)
++		buf[i] = 17;
++	tap_samples = 128;
++	return 128;
++}
++static uint32_t rx_tap_time(void) { return tap_samples * 125u; }
++static const hal_baseband_t fake_baseband = {
++	.rx_rate_hz = 8000, .rx_channels = 1, .rx_hi_hz = 3400,
++	.rx_start = rx_tap_start, .rx_stop = rx_tap_stop, .rx_read = rx_tap_read, .rx_time_us = rx_tap_time,
++};
++#endif
++
+ const board_t board = {
+ 	.name = "fake",
+ 	.hwopts = fake_hwopts,
+@@ -515,6 +542,9 @@ const board_t board = {
+ 	.vocoder = &fake_vocoder,
+ #if CONFIG_AIR
+ 	.air = &fake_air0,
++#endif
++#if CONFIG_M17_RX_TEST
++	.baseband = &fake_baseband,
+ #endif
+ 	.flash = &sim_flash,		// no map until test_factory_reset: RAM only, as on a radio without one
+ };
+@@ -11855,8 +11885,77 @@ static void test_m17_ptt(void)
+ }
+ #endif
+ 
++#if CONFIG_M17_RX_TEST
++static unsigned physical_keys;
++uint32_t input_raw_keys(void) { return physical_keys; }
++
++static void rx_keys(unsigned keys)
++{
++	physical_keys = keys;
++	now += RADIO_TICK_MS;
++	radio_sm_tick(&sm, now);
++}
++
++static void test_m17_rx(void)
++{
++	m17_rx_stats_t status;
++	setup_codeplug();
++	start();
++	rx_keys(2);
++	CHECK(!tap_enabled && !hw.keyed && !tap_starts); // only a simplex FM VFO
++	rx_keys(0);
++	req(RREQ_VFO, 1);
++	sm.view.ch.tx_hz += 500000;
++	rx_keys(2);
++	CHECK(!tap_enabled && !tap_starts);
++	sm.view.ch.tx_hz = sm.view.ch.rx_hz;
++	rx_keys(0);
++	req(RREQ_MONITOR, 1);
++	rx_keys(0);
++	CHECK(!tap_enabled && !tap_starts); // injected monitor is not physical SK1
++	rx_keys(2);
++	CHECK(tap_enabled && sm.air_bench && !hw.keyed && tap_starts == 1);
++	CHECK(m17_rx_snapshot(&status) && status.active && status.samples == 128 && status.peak == 17);
++	req(RREQ_MONITOR, 1);
++	CHECK(tap_enabled);
++	rx_keys(0);
++	CHECK(!tap_enabled && !sm.air_bench && tap_stops == 1 && hw_mode == RADIO_MODE_FM);
++	CHECK(m17_rx_snapshot(&status) && !status.active && status.samples == 128);
++	now = UINT32_MAX - 50;
++	rx_keys(2);
++	CHECK(tap_enabled && tap_starts == 2);
++	now += 15000u;
++	rx_keys(2);
++	CHECK(!tap_enabled && tap_starts == 2 && tap_stops == 2);
++	rx_keys(2);
++	CHECK(!tap_enabled && tap_starts == 2);
++	rx_keys(0);
++	tap_ok = false;
++	rx_keys(2);
++	CHECK(!tap_enabled && !sm.air_bench && tap_starts == 3 && tap_stops == 2 && hw_mode == RADIO_MODE_FM);
++	rx_keys(2);
++	CHECK(tap_starts == 3);
++	rx_keys(0);
++	tap_ok = true;
++	rx_keys(2);
++	req(RREQ_PTT, 1);
++	CHECK(!tap_enabled && !hw.keyed && tap_stops == 3 && sm.view.tx_deny == TXDENY_INHIBIT);
++	req(RREQ_PTT, 0);
++	rx_keys(0);
++	rx_keys(2);
++	CHECK(tap_enabled && tap_starts == 5);
++	rx_keys(3); // physical PTT makes the receive session close even without a queued request
++	CHECK(!tap_enabled && !hw.keyed && tap_stops == 4);
++}
++#endif
++
+ int main(int argc, char **argv)
+ {
++#if CONFIG_M17_RX_TEST
++	test_m17_rx();
++	printf("# radioCoreTestM17Rx: %d checks, %s\n", checks, failures ? "FAILED" : "PASSED");
++	return failures != 0;
++#endif
+ #if CONFIG_M17_PTT_TEST
+ 	test_m17_ptt();
+ 	if (!failures && argc == 3 && strcmp(argv[1], "--capture") == 0) {
+diff --git a/tools/rfoundry_debug.py b/tools/rfoundry_debug.py
+index 782a25f1..8d8e5d59 100644
+--- a/tools/rfoundry_debug.py
++++ b/tools/rfoundry_debug.py
+@@ -203,7 +203,7 @@ PRESS, LONG, REPEAT, DOWN, UP = range(5)
+ VIEW_SECTIONS = ["core", "channel", "dmr", "dmr_call", "dmr_stats", "hotspot", "link", "features", "dmr_data",
+                  "storage", "dmr_ext", "dmr_data_stats", "roam", "aprs", "aprs_set", "dmr_ip", "net", "snmp", "usrp",
+                  "sfr", "tasks", "crash", "watchdog", "reset", "air", "net_svc", "net_link", "cps", "board", "audio", "t3",
+-                 "t3_svc", "t3_roam", "voice_cap", "t3_msg", "t3_ra", "p25", "p25_trunk", "nxdn", "m17"]
++                 "t3_svc", "t3_roam", "voice_cap", "t3_msg", "t3_ra", "p25", "p25_trunk", "nxdn", "m17", "m17_rx"]
+ 
+ OP_CHANNEL_STEP, OP_ZONE_POS, OP_ZONE, OP_VFO, OP_VFO_SET, OP_VFO_STEP, OP_POWER, OP_SQUELCH, OP_BANDWIDTH, \
+     OP_TONE, OP_MONITOR, OP_CLEAR_TEMP, OP_REPLY_CANCEL, OP_HOTSPOT_EXIT, OP_DMR_TARGET, OP_DMR_CONTACT, \
+-- 
+2.53.0
+
