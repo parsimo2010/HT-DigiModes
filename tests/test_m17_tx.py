@@ -33,6 +33,21 @@ class BurstTests(unittest.TestCase):
                 m17.stream_bits(lsf[5*i:5*i+5], i, number, bytes(range(16)))))
         self.assertEqual(result[-192:], m17.symbols(m17.bits(b"\x55\x5d" * 24)))
 
+    def test_voice_lich_wrap_and_release(self):
+        audio = bytes(range(128))
+        link = m17_tx.address("@ALL") + m17_tx.address("AB1CDE") + b"\x00\x05" + bytes(14)
+        lsf = link + m17.crc16(link).to_bytes(2, "big")
+        result = m17_tx.burst_symbols("AB1CDE", "@ALL", voice=audio)
+        self.assertEqual(result[192:384], m17.symbols(m17.link_setup_bits(link)))
+        for index in range(8):
+            part = index % 6
+            bits = m17.stream_bits(lsf[5*part:5*part+5], part, index | (0x8000 if index == 7 else 0),
+                                   audio[16*index:16*index+16])
+            self.assertEqual(result[(2+index)*192:(3+index)*192], m17.symbols(bits))
+        for bad in (b"", bytes(8), bytes(4016)):
+            with self.subTest(length=len(bad)), self.assertRaises(ValueError):
+                m17_tx.burst_symbols("AB1CDE", "@ALL", voice=bad)
+
     def test_extended_preamble_preserves_all_frames(self):
         normal = m17_tx.burst_symbols("AB1CDE", "@ALL")
         extended = m17_tx.burst_symbols("AB1CDE", "@ALL", 280)

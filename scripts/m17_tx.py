@@ -31,21 +31,26 @@ def address(text):
     return number.to_bytes(6, "big")
 
 
-def burst_symbols(source, destination, preamble_ms=40):
+def burst_symbols(source, destination, preamble_ms=40, voice=None):
     if preamble_ms not in (40, 280):
         raise ValueError("supported preamble durations are 40 and 280 ms")
-    link = address(destination) + address(source) + b"\x00\x03" + bytes(14)
+    if voice is not None and (not voice or len(voice) % 16 or len(voice) > 4000):
+        raise ValueError("provide 1 to 250 complete pairs of 8-byte Codec2 3200 frames")
+    content = PAYLOAD * FRAMES if voice is None else voice
+    stream_type = 3 if voice is None else 5
+    link = address(destination) + address(source) + stream_type.to_bytes(2, "big") + bytes(14)
     lsf = link + m17.crc16(link).to_bytes(2, "big")
     burst = [3, -3] * (SYMBOL_RATE * preamble_ms // 2000) + m17.symbols(m17.link_setup_bits(link))
-    for index in range(FRAMES):
-        start = index * 5
-        number = index | (0x8000 if index == FRAMES - 1 else 0)
-        burst += m17.symbols(m17.stream_bits(lsf[start:start+5], index, number, PAYLOAD))
+    for index in range(len(content) // 16):
+        fragment = index % 6
+        start = fragment * 5
+        number = index | (0x8000 if (index + 1) * 16 == len(content) else 0)
+        burst += m17.symbols(m17.stream_bits(lsf[start:start+5], fragment, number, content[16*index:16*index+16]))
     burst += m17.symbols(m17.bits(b"\x55\x5d" * 24))
     return burst
 
 
-def discriminator(source, destination, rate, preamble_ms=40):
+def discriminator(source, destination, rate, preamble_ms=40, voice=None):
     """RRC-shaped deviation in Hz, with short zero-deviation guards."""
     import numpy as np
 
@@ -69,14 +74,14 @@ def discriminator(source, destination, rate, preamble_ms=40):
     taps *= sps / taps.sum()
     # Polyphase pulse shaping avoids a dense 960 ksample/s convolution.
     from scipy.signal import upfirdn
-    deviation = upfirdn(taps, np.asarray(burst_symbols(source, destination, preamble_ms), dtype=float), up=sps)
+    deviation = upfirdn(taps, np.asarray(burst_symbols(source, destination, preamble_ms, voice), dtype=float), up=sps)
     return np.pad(800 * deviation, rate // 100)
 
 
-def waveform(source, destination, rate, preamble_ms=40):
+def waveform(source, destination, rate, preamble_ms=40, voice=None):
     import numpy as np
 
-    deviation = discriminator(source, destination, rate, preamble_ms)
+    deviation = discriminator(source, destination, rate, preamble_ms, voice)
     iq = (0.25 * np.exp(2j * np.pi * np.cumsum(deviation) / rate)).astype("<c8")
     # Taper RF amplitude over the first and last millisecond inside the guards.
     edge = np.sin(np.linspace(0, np.pi / 2, rate // 1000))**2
@@ -86,8 +91,8 @@ def waveform(source, destination, rate, preamble_ms=40):
 
 
 @contextmanager
-def observe_burst(device, path, frequency):
-    """Record two seconds from frontend B while frontend A transmits once."""
+def observe_burst(device, path, frequency, duration=2):
+    """Record frontend B before, during and after the finite frontend A transmission."""
     from gnuradio import blocks, gr, uhd
 
     receiver = uhd.usrp_source(device, uhd.stream_args(cpu_format="fc32", channels=[0]))
@@ -104,7 +109,7 @@ def observe_burst(device, path, frequency):
         raise RuntimeError("UHD observer settings differ from the requested values")
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     graph = gr.top_block("Monitor on frontend B")
-    graph.connect(receiver, blocks.head(gr.sizeof_gr_complex, 2 * TX_RATE),
+    graph.connect(receiver, blocks.head(gr.sizeof_gr_complex, int(duration * TX_RATE)),
                   blocks.file_descriptor_sink(gr.sizeof_gr_complex, fd))
     graph.start()
     try:
@@ -119,7 +124,7 @@ def observe_burst(device, path, frequency):
         if path.stat().st_size > TX_RATE * gr.sizeof_gr_complex:
             raise RuntimeError("Insufficient observer time left for the burst")
         yield
-        wait_samples(2 * TX_RATE)
+        wait_samples(int(duration * TX_RATE))
     finally:
         graph.stop()
         graph.wait()
@@ -146,7 +151,10 @@ def transmit(iq, fpga, fx3, frequency, antenna, gain_db=None, observe_iq=None):
     sink.set_antenna(antenna, 0)
     if sink.get_antenna(0) != antenna:
         raise RuntimeError("UHD did not accept the requested antenna")
-    gain = sink.get_gain_range(0).start() if gain_db is None else gain_db
+    gain_range = sink.get_gain_range(0)
+    gain = gain_range.start() if gain_db is None else gain_db
+    if not gain_range.start() <= gain <= gain_range.stop():
+        raise ValueError("Requested transmit gain is outside the SDR hardware range")
     sink.set_gain(gain, 0)
     if abs(sink.get_gain(0) - gain) > 0.1:
         raise RuntimeError("UHD did not accept the requested transmit gain")
@@ -154,7 +162,7 @@ def transmit(iq, fpga, fx3, frequency, antenna, gain_db=None, observe_iq=None):
     if abs(sink.get_center_freq(0) - frequency) > 1:
         raise RuntimeError("UHD did not accept the requested frequency")
     graph.connect(source, sink)
-    observer = observe_burst(device, observe_iq, frequency) if observe_iq is not None else nullcontext()
+    observer = observe_burst(device, observe_iq, frequency, max(2, len(iq)/TX_RATE + 1.3)) if observe_iq is not None else nullcontext()
     with observer:
         print(f"Sending one {len(iq)/TX_RATE:.3f} s burst at {frequency} Hz, {gain:g} dB gain", flush=True)
         graph.run()
@@ -166,11 +174,12 @@ def main():
     mode.add_argument("--iq-out", type=Path, help="write a new private complex float32 file")
     mode.add_argument("--transmit-once", action="store_true", help="explicitly enable one RF burst")
     parser.add_argument("--source", help="actual station callsign for live RF")
+    parser.add_argument("--voice-bits", type=Path, help="paired 8-byte Codec2 3200 frames for a voice stream")
     parser.add_argument("--destination", default="@ALL")
     parser.add_argument("--preamble-ms", type=int, choices=(40, 280), default=40,
                         help="use 280 ms to check for a weak or missing start of transmission")
     parser.add_argument("--frequency-hz", type=int)
-    parser.add_argument("--gain-db", type=int, choices=(0, 10), help="explicit SDR gain for this test, default minimum")
+    parser.add_argument("--gain-db", type=int, help="explicit transmit gain in dB, checked against the SDR range, default minimum")
     parser.add_argument("--observe-iq", type=Path, help="record frontend B RX2 to a new private file during TX")
     parser.add_argument("--antenna", choices=("TX/RX",))
     parser.add_argument("--fpga", type=Path)
@@ -186,7 +195,9 @@ def main():
     elif any(x is not None for x in (args.frequency_hz, args.antenna, args.fpga, args.fx3, args.gain_db, args.observe_iq)):
         parser.error("RF tuning and image options require --transmit-once")
     try:
-        iq = waveform(args.source or "AB1CDE", args.destination, TX_RATE, args.preamble_ms)
+        voice = args.voice_bits.read_bytes() if args.voice_bits else None
+        content = PAYLOAD * FRAMES if voice is None else voice
+        iq = waveform(args.source or "AB1CDE", args.destination, TX_RATE, args.preamble_ms, voice)
     except ValueError as exc:
         parser.error(str(exc))
     if args.transmit_once:
@@ -196,8 +207,8 @@ def main():
         fd = os.open(args.iq_out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "wb") as output:
             iq.tofile(output)
-    print(f"{len(iq)} samples at {TX_RATE} sample/s. Expected {FRAMES} frames, "
-          f"payload SHA-256 {hashlib.sha256(PAYLOAD * FRAMES).hexdigest()}.")
+    print(f"{len(iq)} samples at {TX_RATE} sample/s. Expected {len(content)//16} frames, "
+          f"payload SHA-256 {hashlib.sha256(content).hexdigest()}.")
 
 
 if __name__ == "__main__":

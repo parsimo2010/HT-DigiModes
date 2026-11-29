@@ -52,6 +52,7 @@ def main():
     parser.add_argument("--antenna", help="verified channel 0 receive port")
     parser.add_argument("--check-ramp", action="store_true", help="expect the lab fixture's 00..0f payload")
     parser.add_argument("--expect-frames", type=int, help="require this exact number of complete payloads")
+    parser.add_argument("--payload-out", type=Path, help="save verified-length decoded payloads to a new private file")
     parser.add_argument("--capture-iq", type=Path, help="save the limited input to a new private complex float32 file")
     args = parser.parse_args()
     if not math.isfinite(args.carrier_offset_hz) or abs(args.carrier_offset_hz) >= args.rate / 2:
@@ -83,6 +84,10 @@ def main():
         raise SystemExit(f"Expected {args.expect_frames} complete payloads, decoded {frames}")
     if args.check_ramp and payload != bytes(range(16)) * frames:
         raise SystemExit("Decoded data differs from the expected ramp")
+    if args.payload_out:
+        fd = os.open(args.payload_out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(payload)
     print(f"{frames} complete payloads, SHA-256 {hashlib.sha256(payload).hexdigest()}")
 
 
