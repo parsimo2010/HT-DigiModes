@@ -1,0 +1,791 @@
+From f6f81b17ea96c02f90421e47bb5aca6a6ce6929d Mon Sep 17 00:00:00 2001
+From: HT DigiModes Lab <lab@localhost>
+Date: Sun, 29 Nov 2026 14:32:09 -0700
+Subject: [PATCH] Run Codec2 3200 on the DM-1701 microphone and speaker with
+ physical M17 PTT
+
+---
+ Makefile                       |  11 +-
+ config/features.mk             |   4 +-
+ core/config.h                  |   3 +
+ core/input/input_forward.c     |   2 +-
+ core/m17/m17_rx.c              |  16 ++-
+ core/m17/m17_view.c            |  11 ++
+ core/m17/m17_voice.c           | 194 +++++++++++++++++++++++++++++++++
+ core/m17/m17_voice.h           |  21 ++++
+ core/radio/radio.h             |   2 +-
+ core/radio/radio_sm.c          | 117 +++++++++++++++++++-
+ core/radio/radio_sm.h          |   4 +
+ core/radio/radio_task.c        |   2 +-
+ core/ui/ui_screens.c           |   4 +
+ platform/stm32f4/hrc/i2s_pcm.c |   4 +
+ tests/host/m17VoiceLoopTest.c  |  85 +++++++++++++++
+ 15 files changed, 466 insertions(+), 14 deletions(-)
+ create mode 100644 core/m17/m17_voice.c
+ create mode 100644 core/m17/m17_voice.h
+ create mode 100644 tests/host/m17VoiceLoopTest.c
+
+diff --git a/Makefile b/Makefile
+index 1a03cae0..990ba7e1 100644
+--- a/Makefile
++++ b/Makefile
+@@ -153,6 +153,10 @@ ifneq ($(CONFIG_AIR),y)
+ APP_SRC += core/fec/conv.c core/fec/golay.c
+ endif
+ endif
++ifeq ($(CONFIG_M17_VOICE),y)
++APP_SRC += core/m17/m17_voice.c
++M17_LIB := $(M17_CODEC_LIB)
++endif
+ ifeq ($(CONFIG_M17_RX_TEST),y)
+ APP_SRC += core/m17/m17_rx.c core/m17/m17_pcm.c
+ endif
+@@ -257,6 +261,9 @@ endif
+ endif
+ 
+ INCLUDES := $(call TP_INCLUDES,-Ihal -Icore -Idrivers -Iboards/$(BOARD) -Iplatform/$(PLATFORM) -I$(BUILD)/gen $(PLATFORM_INC))
++ifeq ($(CONFIG_M17_VOICE),y)
++INCLUDES += -I$(M17_CODEC_INC) -I$(M17_STATION_INC)
++endif
+ 
+ # Firmware version: the commit, with -dirty when tracked files differ from it or untracked sources sit in the built
+ # directories (both end up in the image). Only the files that use RFOUNDRY_GIT or RFOUNDRY_RELEASE get it, through
+@@ -428,9 +435,9 @@ ifeq ($(LTO),1)
+ $(patsubst %.c,$(BUILD)/%.o,$(filter $(LTO_EXCLUDE),$(APP_SRC))): CFLAGS_APP += -fno-lto
+ endif
+ 
+-$(TARGET).elf: $(OBJ) $(LDSCRIPT) $(wildcard platform/$(PLATFORM)/*.ld)
++$(TARGET).elf: $(OBJ) $(M17_LIB) $(LDSCRIPT) $(wildcard platform/$(PLATFORM)/*.ld)
+ 	@rm -f $@.ltrans*.ci	# LTO's call graphs, one per partition: none left from a link with more partitions
+-	$(CC) $(LDFLAGS) -o $@ $(OBJ) -lm
++	$(CC) $(LDFLAGS) -o $@ $(OBJ) $(M17_LIB) -lm
+ $(TARGET).bin: $(TARGET).elf
+ 	$(OBJCOPY) -O binary $(addprefix -j ,$(BIN_SECTIONS)) $< $@
+ 	@echo "image $@: $$(wc -c < $@ | tr -d ' ') bytes, version $(RFOUNDRY_VERSION)$(if $(RFOUNDRY_RELEASE), ($(RFOUNDRY_RELEASE)))"
+diff --git a/config/features.mk b/config/features.mk
+index 3517ee6b..7bf856eb 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -340,6 +340,7 @@ CONFIG_AIR_RAW ?= n
+ CONFIG_M17_FRAME_TEST ?= n
+ CONFIG_M17_PTT_TEST ?= n
+ CONFIG_M17_RX_TEST ?= n
++CONFIG_M17_VOICE ?= n
+ # P25 trunked: the codec of its systems and channels (docs/spec/p25-codeplug.md 3), a control channel decoded and voice
+ # channel grants followed, and where the system allows it registration, voice requests and transmit on the grant
+ # (core/p25/p25_follow.c, docs/spec/p25-trunking.md). Needs P25
+@@ -355,7 +356,7 @@ CONFIG_SATELLITE_TLE ?= $(if $(filter y,$(CONFIG_DEBUGLINK)),y,n)
+ 
+ FEATURES := USB_SERIAL_REQUEST FM SUBTONE DMR DMR_PRIVACY DMR_AES DMR_TALKER_ALIAS DMR_GPS DMR_SMS DMR_TMS DMR_ARS DMR_LRRP DMR_SIGNALING DMR_EMERGENCY DMR_ROAMING DMR_TRUNK DMR_TRUNK_TX DMR_TRUNK_SUPL DMR_TRUNK_GW VOICE_CAPTURE DMR_IP_GATEWAY ZONE_SHARE DMR_UDP_COMPRESS NET_TCP NET_KISS NET_HTTP NET_HTTP_GZIP NET_WEBCTL NET_RADIO_UDP NET_RIGCTL NET_APRSIS NET_USRP MDNS TFTP TFTP_IDDB IDDB_COMPACT DMR_CONTROL_STATION SNMP SFR SFR_DUALPATH_RX SFR_CWID TASK_STACKS \
+ 	USB HOSTLINK USB_NETWORK NET_PPP HOTSPOT HOTSPOT_SPLIT DEBUGLINK CPS_OPENFW CPS_FAST VFO VFO_FM VFO_DMR DIAG BACKLIGHT_TEST FONT_XL FONT_AA FONT_BIG LANG_ES LANG_IT LANG_FR LANG_ZH CJK_GLYPHS LANG_DEFAULT_ES LANG_DEFAULT_IT LANG_DEFAULT_FR LANG_DEFAULT_ZH UI_COLOR UI_SETTINGS SCAN DUAL_WATCH BEEP SIG_TONES FM_TX_TONES DTMF \
+-	RX_EXT VOX REF_TRIM BATTERY_SAVE VIBRATE GPS AUDIO_PROBE STUB_ENTRY NAND_STORAGE CRASH_LOG CRASH_SCREEN CRASH_REPORT WATCHDOG SUPPORT_INFO FAULT_TRACE AM_RX BCAST_FM APRS APRS_AFSK APRS_DMR APRS_RX APRS_IGATE GPS_SKY SATELLITE_TLE KEY_ASSIGN CHANNEL_LIST CHANNEL_EDIT ZONE_EDIT CONTACT_EDIT VOLUME_BAR P25 P25_TRUNK NXDN NXDN_SCRAMBLER AIR_RAW M17_FRAME_TEST M17_PTT_TEST M17_RX_TEST
++	RX_EXT VOX REF_TRIM BATTERY_SAVE VIBRATE GPS AUDIO_PROBE STUB_ENTRY NAND_STORAGE CRASH_LOG CRASH_SCREEN CRASH_REPORT WATCHDOG SUPPORT_INFO FAULT_TRACE AM_RX BCAST_FM APRS APRS_AFSK APRS_DMR APRS_RX APRS_IGATE GPS_SKY SATELLITE_TLE KEY_ASSIGN CHANNEL_LIST CHANNEL_EDIT ZONE_EDIT CONTACT_EDIT VOLUME_BAR P25 P25_TRUNK NXDN NXDN_SCRAMBLER AIR_RAW M17_FRAME_TEST M17_PTT_TEST M17_RX_TEST M17_VOICE
+ 
+ # The panel's width in pixels: the display class the board's board.toml names (hardware.gallery = "160x128", the width
+ # first). Empty when it names none, which counts as a narrow panel
+@@ -429,6 +430,7 @@ $(if $(and $(call feature_on,M17_PTT_TEST),$(if $(and $(call feature_on,AIR),$(c
+ $(if $(and $(call feature_on,M17_PTT_TEST),$(call feature_on,AIR_RAW)),$(error M17_PTT_TEST requires AIR_RAW disabled))
+ $(if $(and $(call feature_on,M17_RX_TEST),$(if $(and $(filter dm1701,$(BOARD)),$(call feature_on,M17_FRAME_TEST),$(call feature_on,AIR),$(call feature_on,DMR),$(call feature_on,VFO_FM)),,x)),$(error M17_RX_TEST needs BOARD=dm1701, frame test, air, DMR and FM VFO))
+ $(if $(and $(call feature_on,M17_RX_TEST),$(call feature_on,M17_PTT_TEST)),$(error M17_RX_TEST is receive-only and conflicts with M17_PTT_TEST))
++$(if $(and $(call feature_on,M17_VOICE),$(if $(and $(call feature_on,M17_RX_TEST),$(call feature_on,AIR_RAW)),,x)),$(error M17_VOICE needs M17_RX_TEST and AIR_RAW))
+ $(if $(and $(call feature_on,M17_FRAME_TEST),$(if $(call feature_on,DEBUGLINK),,x)),$(error CONFIG_M17_FRAME_TEST=y needs CONFIG_DEBUGLINK=y))
+ ifneq ($(call feature_on,DEBUGLINK),)
+   ifeq ($(call feature_on,HOSTLINK),)
+diff --git a/core/config.h b/core/config.h
+index d0ac06a4..b248d7cb 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -357,6 +357,9 @@
+ #ifndef CONFIG_M17_PTT_TEST
+ #define CONFIG_M17_PTT_TEST 0
+ #endif
++#ifndef CONFIG_M17_VOICE
++#define CONFIG_M17_VOICE 0
++#endif
+ #ifndef CONFIG_M17_RX_TEST
+ #define CONFIG_M17_RX_TEST 0
+ #endif
+diff --git a/core/input/input_forward.c b/core/input/input_forward.c
+index 7f990813..5e1e47a4 100644
+--- a/core/input/input_forward.c
++++ b/core/input/input_forward.c
+@@ -7,7 +7,7 @@
+ void input_forward(const input_event_t *ev, bool ptt_blocked)
+ {
+ 	if (ev->action == ACT_PTT && (ev->gesture == GESTURE_UP || (ev->gesture == GESTURE_DOWN && !ptt_blocked))) {
+-#if CONFIG_M17_PTT_TEST
++#if CONFIG_M17_PTT_TEST || CONFIG_M17_VOICE
+ 		radio_req_ptt_local_test(ev->gesture == GESTURE_DOWN);
+ #else
+ 		radio_req_ptt(ev->gesture == GESTURE_DOWN);
+diff --git a/core/m17/m17_rx.c b/core/m17/m17_rx.c
+index f714e4a7..8f26f96a 100644
+--- a/core/m17/m17_rx.c
++++ b/core/m17/m17_rx.c
+@@ -2,6 +2,10 @@
+ // M17 plain data stream receiver, derived from the M17 Protocol Specification.
+ #include "m17_rx.h"
+ #include "m17_frame.h"
++#include "config.h"
++#if CONFIG_M17_VOICE
++#include "m17_voice.h"
++#endif
+ #include "hal_radio.h"
+ #include "air/air_syms.h"
+ #include "fec/conv.h"
+@@ -55,11 +59,15 @@ static bool read_link(m17_rx_t *rx)
+ 	uint8_t bytes[31] = {0};
+ 	bool inverted = rx->kind == STREAM;
+ 	unchannel(rx->frame, inverted, coded);
+-	// This bench receiver intentionally accepts only plain data streams (TYPE 0003).
+-	if (viterbi(coded, decisions, true, bytes) > 45 || bytes[12] != 0 || bytes[13] != 3 ||
++	// Accept only supported plain stream types after checking the complete link header.
++	if (viterbi(coded, decisions, true, bytes) > 45 || bytes[12] != 0 || (bytes[13] != 3 && !(CONFIG_M17_VOICE && bytes[13] == 5)) ||
+ 	    m17_crc16(bytes, 28) != (uint16_t)((bytes[28] << 8) | bytes[29]))
+ 		return false;
+ 	memcpy(rx->link, bytes, sizeof(rx->link));
++	#if CONFIG_M17_VOICE
++	if (bytes[13] == 5)
++		m17_voice_link();
++#endif
+ 	rx->inverted = inverted;
+ 	rx->linked = true;
+ 	rx->stats.links++;
+@@ -95,6 +103,10 @@ static bool read_stream(m17_rx_t *rx)
+ 	    viterbi(coded + 96, decisions, false, bytes) > 32)
+ 		return false;
+ 	unsigned num = ((bytes[0] & 0x7f) << 8) | bytes[1];
++	#if CONFIG_M17_VOICE
++	if (rx->link[13] == 5)
++		m17_voice_payload(num, bytes + 2, (bytes[0] & 0x80) != 0);
++#endif
+ 	rx->stats.frames++;
+ 	if (num < M17_RX_SLOTS) {
+ 		bool ramp = true;
+diff --git a/core/m17/m17_view.c b/core/m17/m17_view.c
+index c2bdec70..e9f9fc03 100644
+--- a/core/m17/m17_view.c
++++ b/core/m17/m17_view.c
+@@ -31,6 +31,9 @@ void debuglink_view_m17(dl_text_t *t)
+ #include "config.h"
+ #if CONFIG_M17_RX_TEST
+ #include "m17_rx.h"
++#if CONFIG_M17_VOICE
++#include "m17_voice.h"
++#endif
+ 
+ void debuglink_view_m17_rx(dl_text_t *t)
+ {
+@@ -50,6 +53,14 @@ void debuglink_view_m17_rx(dl_text_t *t)
+ 	        st.path ? "equalized" : "flat", (unsigned)st.flat_syncs, (unsigned)st.equalized_syncs);
+ 	dl_text(t, "m17_rx.work_us_max=%u\nm17_rx.budget_hits=%u\n",
+ 	        (unsigned)st.work_us_max, (unsigned)st.budget_hits);
++#if CONFIG_M17_VOICE
++	m17_voice_stats_t v;
++	m17_voice_stats(&v);
++	dl_text(t, "m17v.rx=%u\nm17v.played=%u\nm17v.encoded=%u\nm17v.tx=%u\n"
++	           "m17v.drops=%u\nm17v.hash=%08x\nm17v.pcm=%u\nm17v.mic=%u\n",
++	        (unsigned)v.rx_packets, (unsigned)v.played, (unsigned)v.encoded, (unsigned)v.tx_frames,
++	        (unsigned)v.drops, (unsigned)v.rx_hash, (unsigned)v.pcm_peak, (unsigned)v.mic_peak);
++#endif
+ 	static const char hex[] = "0123456789abcdef";
+ 	for (unsigned i = 0; i < M17_RX_SLOTS; i++) {
+ 		if (!(st.mask & (1u << i)))
+diff --git a/core/m17/m17_voice.c b/core/m17/m17_voice.c
+new file mode 100644
+index 00000000..1d9717df
+--- /dev/null
++++ b/core/m17/m17_voice.c
+@@ -0,0 +1,194 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 HT DigiModes Lab
++// Codec2 is supplied as a separate LGPL library. Each direction owns the queue's head or tail.
++#include <string.h>
++#include "board.h"
++#include "codec2_mod.h"
++#include "m17_voice.h"
++#include "m17_frame.h"
++#include "m17_station.h"
++
++enum { OFF, RECEIVE, TRANSMIT, QUEUE = 16 };
++_Static_assert(CODEC2_SAMPLES_PER_FRAME == AUDIO_BLOCK_SAMPLES && CODEC2_BYTES_PER_FRAME == 8, "Codec2 3200");
++static union { codec2_encoder_t enc; codec2_decoder_t dec; } codec;
++static volatile unsigned mode;
++static bool audio_on, primed, routed, tx_final, pending_rx;
++static volatile bool last_queued;
++static volatile uint32_t head, tail;
++static uint8_t queue[QUEUE][8];
++static volatile m17_voice_stats_t stats;
++static uint32_t last_play_us, prev_play;
++static uint16_t last_rx_number;
++static bool have_number;
++static uint8_t link[30], packed[320], last_half[8];
++static unsigned pending;
++static uint16_t number;
++
++#define LOAD(p) __atomic_load_n(&(p), __ATOMIC_ACQUIRE)
++#define STORE(p,v) __atomic_store_n(&(p), (v), __ATOMIC_RELEASE)
++
++static uint32_t hash_block(uint32_t hash, const uint8_t *data, unsigned n)
++{
++	for (unsigned i = 0; i < n; i++) hash = (hash ^ data[i]) * 16777619u;
++	return hash;
++}
++
++static unsigned peak(const int16_t *s)
++{
++	unsigned max = 0;
++	for (unsigned i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
++		int x = s[i];
++		unsigned a = x < 0 ? -x : x;
++		if (a > max) max = a;
++	}
++	return max;
++}
++
++static void audio_block(const int16_t *mic, int16_t *speaker, void *ctx)
++{
++	(void)ctx;
++	unsigned h = LOAD(head), t = LOAD(tail);
++	memset(speaker, 0, AUDIO_BLOCK_SAMPLES * sizeof(*speaker));
++	if (LOAD(mode) == TRANSMIT) {
++		if (h-t == QUEUE) { stats.drops++; return; }
++		unsigned level = peak(mic);
++		if (level > stats.mic_peak) stats.mic_peak = level;
++		codec2_encode(&codec.enc, queue[h % QUEUE], mic);
++		STORE(head, h+1);
++		stats.encoded++;
++	} else if (LOAD(mode) == RECEIVE) {
++		if (!primed && (h-t >= 4 || (last_queued && h!=t))) primed = true;
++		if (!primed || h==t) return;
++		codec2_decode(&codec.dec, speaker, queue[t % QUEUE]);
++		STORE(tail, t+1);
++		stats.played++;
++		unsigned level = peak(speaker);
++		if (level > stats.pcm_peak) stats.pcm_peak = level;
++	}
++}
++
++void m17_voice_audio_stop(void)
++{
++	STORE(mode, OFF);
++	if (audio_on) {
++		board.audio->stop();
++		if (routed) board.audio->speaker_pcm(false);
++	}
++	routed = audio_on = primed = last_queued = pending_rx = false;
++	STORE(head, 0); STORE(tail, 0);
++}
++
++static bool audio_start(unsigned next)
++{
++	if (!board.audio || !board.audio->start || !board.audio->stop || !board.audio->speaker_pcm)
++		return false;
++	m17_voice_audio_stop();
++	memset(&codec, 0, sizeof(codec));
++	if (next == RECEIVE) codec2_decoder_init(&codec.dec);
++	else codec2_encoder_init(&codec.enc);
++	STORE(mode, next);
++	audio_on = board.audio->start(audio_block,NULL);
++	if (!audio_on) STORE(mode, OFF);
++	return audio_on;
++}
++
++void m17_voice_link(void)
++{
++	stats.rx_packets = stats.played = stats.pcm_peak = stats.drops = 0;
++	stats.rx_hash = 2166136261u;
++	have_number = false;
++	prev_play = 0;
++	last_play_us = board.baseband->now_us();
++	pending_rx = true;
++}
++
++void m17_voice_payload(uint16_t num, const uint8_t data[16], bool last)
++{
++	if (LOAD(mode) != RECEIVE || (have_number && num == last_rx_number)) return;
++	have_number = true;
++	last_rx_number = num;
++	unsigned h = LOAD(head), t = LOAD(tail);
++	if (h-t > QUEUE-2) { stats.drops++; return; }
++	memcpy(queue[h % QUEUE], data, 8);
++	memcpy(queue[(h+1) % QUEUE], data+8, 8);
++	STORE(head,h+2);
++	stats.rx_packets++;
++	stats.rx_hash = hash_block(stats.rx_hash,data,16);
++
++	if (last) last_queued = true;
++}
++
++void m17_voice_rx_service(uint32_t now_ms)
++{
++	if (pending_rx) audio_start(RECEIVE);
++	if (LOAD(mode)!=RECEIVE) return;
++	if (!routed && stats.rx_packets) { board.audio->speaker_pcm(true); routed = true; }
++	// Use one wrapping clock for the stream and drain the board's few queued speaker blocks.
++	(void)now_ms;
++	uint32_t now = board.baseband->now_us();
++	if (stats.played != prev_play) { prev_play = stats.played; last_play_us = now; }
++	if (now-last_play_us > (last_queued ? 180000u : 500000u)) m17_voice_audio_stop();
++}
++
++bool m17_voice_tx_start(void)
++{
++	if (!audio_start(TRANSMIT)) return false;
++	static const uint8_t source[6] = M17_STATION_BYTES;
++	memset(link,0,sizeof(link)); memset(link,0xff,6); memcpy(link+6,source,6); link[13]=5;
++	uint16_t crc=m17_crc16(link,28); link[28]=crc>>8;link[29]=(uint8_t)crc;
++	// Three 40 ms preambles allow the mic and transmitter to start before live speech.
++	memset(packed,0x77,144);
++	m17_link_frame(link,packed+144); pending=192; number=0; tx_final=false;
++	stats.encoded=stats.tx_frames=stats.mic_peak=stats.drops=0;
++	memset(last_half,0,sizeof(last_half));
++	return true;
++}
++
++static void append_frame(bool final)
++{
++	uint8_t data[16];
++	unsigned h=LOAD(head),t=LOAD(tail);
++	for (unsigned i=0;i<2;i++) {
++		if (t!=h) { memcpy(last_half,queue[t % QUEUE],8); t++; }
++		memcpy(data+i*8,last_half,8);
++	}
++	STORE(tail,t);
++	unsigned part=number % 6;
++	m17_stream_frame(link+5*part,part,number | (final ? 0x8000u : 0),data,packed+pending);
++	pending+=48; number=(number+1)&0x7fff; stats.tx_frames++;
++	if (final) {
++		for (unsigned i=0;i<48;i+=2) { packed[pending++]=0x55;packed[pending++]=0x5d; }
++		tx_final=true;
++	}
++}
++
++bool m17_voice_tx_fill(const hal_air_t *air, bool finish)
++{
++	// Freeze the microphone queue on release. Keep its stored blocks until the end frame is queued.
++	if (finish && LOAD(mode)==TRANSMIT) {
++		STORE(mode, OFF);
++		if (audio_on) board.audio->stop();
++		audio_on=false;
++	}
++	unsigned chunk=air->tx_chunk_syms/4;
++	if (!chunk || chunk>sizeof(((air_tx_chunk_t *)0)->syms)) return false;
++	while (air->tx_space()>0) {
++		if (pending<chunk && !tx_final) {
++			unsigned n=LOAD(head)-LOAD(tail);
++			if (n<2 && !finish) return true;
++			append_frame(finish && n<=2);
++		}
++		if (!pending || (pending<chunk && !tx_final)) return true;
++		unsigned n=pending<chunk?pending:chunk;
++		air_tx_chunk_t c = { .nsyms = n*4, .flags = tx_final && n==pending ? AIR_TX_LAST : 0 };
++		memcpy(c.syms,packed,n);
++		if (!air->tx_queue(&c)) return false;
++		pending-=n; memmove(packed,packed+n,pending);
++	}
++	return true;
++}
++
++void m17_voice_stats(m17_voice_stats_t *out)
++{
++	*out=stats;
++}
+diff --git a/core/m17/m17_voice.h b/core/m17/m17_voice.h
+new file mode 100644
+index 00000000..6a7d4e32
+--- /dev/null
++++ b/core/m17/m17_voice.h
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 HT DigiModes Lab
++#ifndef M17_VOICE_H
++#define M17_VOICE_H
++#include <stdbool.h>
++#include <stdint.h>
++#include "hal_air.h"
++
++typedef struct {
++	uint32_t rx_packets, played, encoded, tx_frames, drops, rx_hash, pcm_peak, mic_peak;
++} m17_voice_stats_t;
++
++// Radio task owns sessions and the modem. The 20 ms audio callback owns the codec state.
++void m17_voice_link(void);
++void m17_voice_payload(uint16_t number, const uint8_t data[16], bool last);
++void m17_voice_rx_service(uint32_t now_ms);
++void m17_voice_audio_stop(void);
++bool m17_voice_tx_start(void);
++bool m17_voice_tx_fill(const hal_air_t *air, bool finish);
++void m17_voice_stats(m17_voice_stats_t *out);
++#endif
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 3a0d5c73..991cc2c7 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -606,7 +606,7 @@ radio_vfo_copy_t radio_req_vfo_copy_checked(void);
+ // 8.33 kHz air band grid (radio/radio_am.h); 0 = auto, the width's: 12.5 kHz, 25 kHz wide or in the air band
+ void radio_req_vfo_step_size(uint32_t hz);
+ void radio_req_ptt(bool down);
+-#if CONFIG_M17_PTT_TEST
++#if CONFIG_M17_PTT_TEST || CONFIG_M17_VOICE
+ // Input engine only. The bench verifies both physical contacts again in the radio task.
+ #define RADIO_PTT_LOCAL_TEST 3
+ void radio_req_ptt_local_test(bool down);
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 777365b3..fcaf3855 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -19,6 +19,9 @@
+ #endif
+ #if CONFIG_M17_RX_TEST
+ #include "m17/m17_pcm.h"
++#if CONFIG_M17_VOICE
++#include "m17/m17_voice.h"
++#endif
+ #endif
+ #include "codeplug/codeplug_modes.h"	// channel kinds (docs/spec/channel-modes.md): parked channels, in every build
+ #include "codeplug/codeplug_tag.h"	// CODEPLUG_SYSTEM_NONE
+@@ -1461,9 +1464,19 @@ static bool sfr_repeats_now(void)
+ // trunking, the hotspot, a CW ID, a beacon), is checked here and not only by each path: TX inhibit, a hardware option
+ // still pending, a critical battery. The test TX limit (tx_limit.h) refuses what it doesn't allow, as a board that
+ // can't key there would
++static bool m17_inhibit(const radio_sm_t *sm)
++{
++#if CONFIG_M17_VOICE
++	return !sm->m17_voice_open;
++#else
++	(void)sm;
++	return CONFIG_M17_RX_TEST;
++#endif
++}
++
+ static bool tx_held(const radio_sm_t *sm)
+ {
+-	return CONFIG_M17_RX_TEST || sm->set.tx_inhibit || (board_hwopt_pending() != NULL) || (sm->batt.level == BATT_CRITICAL);
++	return m17_inhibit(sm) || sm->set.tx_inhibit || (board_hwopt_pending() != NULL) || (sm->batt.level == BATT_CRITICAL);
+ }
+ 
+ static bool key_tx(const radio_sm_t *sm, uint32_t hz, radio_bw_t bw, uint8_t power, const subtone_t *tone)
+@@ -1489,7 +1502,7 @@ static uint8_t tx_check(const radio_sm_t *sm)
+ 	const channel_t *ch = &sm->view.ch;
+ 	// A trunked channel's frequencies are the system's: checked when it keys (p25t_tick, p25t_burst)
+ 	bool trunk = ch->kind == CODEPLUG_KIND_P25_TRUNK;
+-	if (CONFIG_M17_RX_TEST || sm->set.tx_inhibit || (!trunk && !tx_limit_allows(ch->tx_hz))) {
++	if (m17_inhibit(sm) || sm->set.tx_inhibit || (!trunk && !tx_limit_allows(ch->tx_hz))) {
+ 		return TXDENY_INHIBIT;		// the test TX limit denies PTT as the inhibit does
+ 	}
+ #if CONFIG_AM_RX
+@@ -7608,11 +7621,13 @@ static bool m17_vfo(const radio_sm_t *sm)
+ 
+ #endif
+ 
+-#if CONFIG_M17_PTT_TEST
++#if CONFIG_M17_PTT_TEST || CONFIG_M17_VOICE
+ static const air_profile_t m17_profile = {
+ 	.sym_rate = 4800, .levels = 4, .shape = AIR_SHAPE_RRC, .shape_param = 50,
+ 	.dev_outer_hz = 2400, .timing = AIR_TIMING_CONTINUOUS, .bw = RADIO_BW_12K5, .idle = 0x77,
+ };
++#endif
++#if CONFIG_M17_PTT_TEST
+ enum { M17_CAP_MS = 650 };
+ 
+ static void m17_event(const air_event_t *ev, void *ctx)
+@@ -7703,6 +7718,9 @@ static void m17_rx_report(const radio_sm_t *sm, bool active)
+ 
+ static void m17_rx_close(radio_sm_t *sm, uint32_t now_ms)
+ {
++#if CONFIG_M17_VOICE
++	m17_voice_audio_stop();
++#endif
+ 	board.baseband->rx_stop();
+ 	sm->m17_rx_open = false;
+ 	sm->m17_rx_host = false;
+@@ -7715,11 +7733,11 @@ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	enum { WINDOW_MS = 15000, SLICE_SAMPLES = 64, SLICES_PER_TICK = 2, TARGET_WORK_US = 6500 };
+ 	const hal_baseband_t *bb = board.baseband;
+ 	unsigned keys = m17_keys();
+-	bool listen = sm->m17_rx_host ? keys == 0 : keys == M17_ARM;
++	bool listen = (CONFIG_M17_VOICE || sm->m17_rx_host) ? keys == 0 : keys == M17_ARM;
+ 	if (keys == 0)
+ 		sm->m17_rx_wait_release = false;
+ 	if (sm->m17_rx_open &&
+-	    (!listen || !m17_vfo(sm) || (uint32_t)(now_ms - sm->m17_rx_start_ms) >= WINDOW_MS)) {
++	    (!listen || !m17_vfo(sm) || (!CONFIG_M17_VOICE && (uint32_t)(now_ms - sm->m17_rx_start_ms) >= WINDOW_MS))) {
+ 		m17_rx_close(sm, now_ms);
+ 		sm->m17_rx_wait_release = keys != 0;
+ 		return;
+@@ -7765,11 +7783,73 @@ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ 			break;
+ 		}
+ 	}
++#if CONFIG_M17_VOICE
++	m17_voice_rx_service(now_ms);
++#endif
+ 	if (read)
+ 		m17_rx_report(sm, true);
+ }
+ #endif
+ 
++#if CONFIG_M17_VOICE
++static void voice_tx_event(const air_event_t *event, void *ctx)
++{
++	radio_sm_t *sm = ctx;
++	if (event->kind == AIR_EV_TX_DONE || event->kind == AIR_EV_TX_UNDERRUN)
++		__atomic_store_n(&sm->m17_voice_done, true, __ATOMIC_RELEASE);
++}
++
++static void voice_tx_close(radio_sm_t *sm, uint32_t now_ms)
++{
++	if (sm->m17_voice_open) {
++		board.air->tx_abort();
++		bench_unkey(sm);
++		board.air->close();
++	}
++	sm->m17_voice_open = false;
++	m17_voice_audio_stop();
++	bench_leave(sm, now_ms);
++}
++
++static void voice_press(radio_sm_t *sm, int arg, uint32_t now_ms)
++{
++	if (sm->m17_voice_open || arg != RADIO_PTT_LOCAL_TEST || !sm->m17_voice_armed ||
++	    m17_keys() != M17_PTT || ptt_line_stuck() || !m17_vfo(sm) || !board.air ||
++	    !(board.air->fit(&m17_profile) & AIR_FIT_TX))
++		return;
++	sm->m17_voice_armed = false;
++	if (sm->m17_rx_open)
++		m17_rx_close(sm, now_ms);
++	if (sm->air_bench || sm->view.state != RS_IDLE)
++		return;
++	bench_enter(sm, now_ms);
++	if (!sm->air_bench)
++		return;
++	sm->m17_voice_finishing = false;
++	__atomic_store_n(&sm->m17_voice_done, false, __ATOMIC_RELEASE);
++	sm->m17_voice_open = board.air->open(&m17_profile, voice_tx_event, sm);
++	if (sm->m17_voice_open && tx_check(sm) == TXDENY_NONE && m17_voice_tx_start() &&
++	    m17_voice_tx_fill(board.air, false) && m17_keys() == M17_PTT)
++		bench_key(sm, 30000, now_ms);
++	if (!sm->bench_keyed)
++		voice_tx_close(sm, now_ms);
++}
++
++static void voice_tx_tick(radio_sm_t *sm, uint32_t now_ms)
++{
++	bench_tick(sm, now_ms);
++	if (m17_keys() != M17_PTT && !sm->m17_voice_finishing) {
++		sm->m17_voice_finishing = true;
++		sm->m17_voice_release_ms = now_ms;
++	}
++	if (!sm->bench_keyed || tx_held(sm) || ptt_line_stuck() ||
++	    __atomic_load_n(&sm->m17_voice_done, __ATOMIC_ACQUIRE) ||
++	    (sm->m17_voice_finishing && now_ms - sm->m17_voice_release_ms > 650) ||
++	    !m17_voice_tx_fill(board.air, sm->m17_voice_finishing))
++		voice_tx_close(sm, now_ms);
++}
++#endif
++
+ // --- Settings: what the radio was set to, back at power-on (core/settings), and saved when it changes ---
+ 
+ // The radio's own DMR ID, the codeplug's (set on the radio in Settings > My radio, which writes the codeplug). Taken
+@@ -9270,6 +9350,17 @@ static void bench_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_m
+ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ {
+ 	sm->led_now = now_ms;
++#if CONFIG_M17_VOICE
++	if (req->type == RREQ_PTT) {
++		voice_press(sm, req->arg, now_ms);
++		return;
++	}
++	if (sm->m17_voice_open) {
++		if (req->type != RREQ_POWER_OFF)
++			return;
++		voice_tx_close(sm, now_ms);
++	}
++#endif
+ #if CONFIG_M17_RX_TEST
+ 	if (req->type == RREQ_M17_LISTEN) {
+ 		if (!sm->m17_rx_open && !sm->air_bench && !m17_keys() && m17_vfo(sm)) {
+@@ -9840,7 +9931,13 @@ static int16_t rssi_held(radio_sm_t *sm, int16_t rssi_dbm)
+ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	radio_status_t st;
+-#if CONFIG_M17_RX_TEST
++#if CONFIG_M17_VOICE
++	if (sm->m17_rx_open || sm->m17_voice_open) {
++		follow_volume(sm);
++		battery_poll(sm, now_ms);
++		return;
++	}
++#elif CONFIG_M17_RX_TEST
+ 	if (sm->m17_rx_open)
+ 		return;
+ #endif
+@@ -10178,6 +10275,14 @@ static void t3_kv_retry(radio_sm_t *sm)
+ 
+ void radio_sm_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
++#if CONFIG_M17_VOICE
++	if (sm->m17_voice_open) {
++		voice_tx_tick(sm, now_ms);
++		return;
++	}
++	if (m17_keys() == 0)
++		sm->m17_voice_armed = true;
++#endif
+ #if CONFIG_M17_RX_TEST
+ 	m17_rx_tick(sm, now_ms);
+ 	if (sm->m17_rx_open)
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 1c0ab5e6..5e6c21c0 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -357,6 +357,10 @@ typedef struct {
+ 	uint16_t m17_offset;		// bytes accepted by the modem queue
+ #endif
+ #if CONFIG_M17_RX_TEST
++#if CONFIG_M17_VOICE
++	bool m17_voice_open, m17_voice_armed, m17_voice_done, m17_voice_finishing;
++	uint32_t m17_voice_release_ms;
++#endif
+ 	bool m17_rx_open, m17_rx_host;
+ 	bool m17_rx_wait_release;
+ 	uint32_t m17_rx_start_ms;
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index 78708d62..a0eb1662 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -659,7 +659,7 @@ void radio_req_vfo_tx(uint32_t hz) { post(RREQ_VFO_TX, (int32_t)hz, 0); }
+ void radio_req_vfo_step_size(uint32_t hz) { post(RREQ_VFO_STEP_SIZE, (int32_t)hz, 0); }
+ // PTT and monitor edges must not be lost (a lost release would keep transmitting until the time-out)
+ void radio_req_ptt(bool down) { post(RREQ_PTT, down, pdMS_TO_TICKS(50)); }
+-#if CONFIG_M17_PTT_TEST
++#if CONFIG_M17_PTT_TEST || CONFIG_M17_VOICE
+ void radio_req_ptt_local_test(bool down) { post(RREQ_PTT, down ? RADIO_PTT_LOCAL_TEST : 0, pdMS_TO_TICKS(50)); }
+ #endif
+ void radio_req_ptt_host(bool down) { post(RREQ_PTT, down ? 2 : 0, pdMS_TO_TICKS(50)); }
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 1052c152..f04c373d 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -302,6 +302,10 @@ static uint8_t rssi_bars(int16_t dbm)
+ // (docs/spec/channel-modes.md) its kind's short name
+ static const char *mode_word(const radio_view_t *v)
+ {
++#if CONFIG_M17_VOICE
++	if (v->vfo && v->ch.mode == RADIO_MODE_FM && v->ch.rx_hz == v->ch.tx_hz && !v->scan)
++		return "M17";
++#endif
+ 	if (v->ch.kind != CODEPLUG_KIND_NONE) {
+ 		return codeplug_kind_name(v->ch.kind);
+ 	}
+diff --git a/platform/stm32f4/hrc/i2s_pcm.c b/platform/stm32f4/hrc/i2s_pcm.c
+index 47cb52d2..dedf0113 100644
+--- a/platform/stm32f4/hrc/i2s_pcm.c
++++ b/platform/stm32f4/hrc/i2s_pcm.c
+@@ -42,7 +42,11 @@
+ #define DMA_RAM_OK(p)		configASSERT(((uintptr_t)(p) >> 24) == 0x20u)
+ 
+ #define AUDIO_TASK_PRIORITY	5	// above the radio task: a late block is an audible gap
++#if CONFIG_M17_VOICE
++#define AUDIO_TASK_STACK 2304
++#else
+ #define AUDIO_TASK_STACK	1280	// words: the vocoder in the callback needs about 4 KB (stock_vocoder.c)
++#endif
+ #define AUDIO_IRQ_PRIORITY	6	// numerically >= 4 for FreeRTOS API calls
+ 
+ #define PIN_I2S_WS		GPIOA, GPIO_PIN_15	// AF6
+diff --git a/tests/host/m17VoiceLoopTest.c b/tests/host/m17VoiceLoopTest.c
+new file mode 100644
+index 00000000..ae0dc669
+--- /dev/null
++++ b/tests/host/m17VoiceLoopTest.c
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: MIT
++// Host loop through the same microphone callback, physical-layer chunks, link decoder and speaker callback.
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include "board.h"
++#include "m17/m17_voice.h"
++#include "m17/m17_rx.h"
++
++static uint32_t clock_us = UINT32_MAX - 100000;
++static audio_block_cb_t audio;
++static bool speaker, last;
++static uint8_t air_bytes[20000];
++static size_t used;
++
++static uint32_t now(void) { return clock_us; }
++static bool start(audio_block_cb_t cb, void *ctx) { (void)ctx; audio = cb; return true; }
++static void stop(void) { audio = NULL; }
++static void route(bool on) { speaker = on; }
++static uint8_t space(void) { return 1; }
++static bool enqueue(const air_tx_chunk_t *c)
++{
++	assert(!last && c->nsyms <= 144 && c->nsyms % 4 == 0);
++	last = (c->flags & AIR_TX_LAST) != 0;
++	assert(last || c->nsyms == 144);
++	assert(used + c->nsyms / 4 <= sizeof(air_bytes));
++	memcpy(air_bytes + used, c->syms, c->nsyms / 4);
++	used += c->nsyms / 4;
++	return true;
++}
++static const hal_air_t air = { .tx_space = space, .tx_queue = enqueue, .tx_chunk_syms = 144 };
++static const hal_audio_t sound = { .start = start, .stop = stop, .speaker_pcm = route };
++static const hal_baseband_t base = { .now_us = now };
++const board_t board = { .audio = &sound, .baseband = &base };
++
++int main(int argc, char **argv)
++{
++	assert(argc == 3);
++	FILE *speech = fopen(argv[1], "rb"), *decoded = fopen(argv[2], "wb");
++	assert(speech && decoded && m17_voice_tx_start() && m17_voice_tx_fill(&air, false));
++	int16_t mic[AUDIO_BLOCK_SAMPLES], pcm[AUDIO_BLOCK_SAMPLES];
++	unsigned blocks = 0;
++	while (fread(mic, sizeof(*mic), AUDIO_BLOCK_SAMPLES, speech) == AUDIO_BLOCK_SAMPLES) {
++		audio(mic, pcm, NULL);
++		assert(m17_voice_tx_fill(&air, false));
++		blocks++;
++	}
++	assert(m17_voice_tx_fill(&air, true) && last && !audio);
++	assert(used % 48 == 0 && blocks > 6);
++	m17_rx_t rx = {0};
++	for (size_t i = 144; i < used - 48; i += 48) {
++		air_chunk_t c = { .nsyms = 144, .sync_at = 0, .sync_id = i == 144 ? 1 : 2, .hard = air_bytes + i };
++		m17_rx_chunk(&c, &rx);
++		c.nsyms = 48;
++		c.sync_at = -1;
++		c.hard += 36;
++		m17_rx_chunk(&c, &rx);
++		m17_voice_rx_service(0);
++		if (i == 144) continue;
++		for (unsigned half = 0; half < 2; half++) {
++			memset(pcm, 0, sizeof(pcm));
++			audio(mic, pcm, NULL);
++			if (i > 192) assert(fwrite(pcm, sizeof(*pcm), AUDIO_BLOCK_SAMPLES, decoded) == AUDIO_BLOCK_SAMPLES);
++			clock_us += 20000;
++			m17_voice_rx_service(0);
++		}
++	}
++	assert(rx.stats.links == 1 && rx.stats.ends == 1 && speaker);
++	for (unsigned i = 0; i < 2; i++) {
++		audio(mic, pcm, NULL);
++		assert(fwrite(pcm, sizeof(*pcm), AUDIO_BLOCK_SAMPLES, decoded) == AUDIO_BLOCK_SAMPLES);
++	}
++	clock_us += 20000;
++	m17_voice_rx_service(0);
++	clock_us += 250000;
++	m17_voice_rx_service(0);
++	m17_voice_stats_t st;
++	m17_voice_stats(&st);
++	assert(!audio && !speaker && st.drops == 0 && st.encoded == blocks);
++	assert(st.rx_packets * 2 == st.played && st.tx_frames == st.rx_packets && st.pcm_peak > 0);
++	printf("%u mic blocks, %u M17 frames, %u speaker blocks, peak %u, zero drops\n",
++	       blocks, st.rx_packets, st.played, st.pcm_peak);
++	fclose(speech);
++	return fclose(decoded);
++}
+-- 
+2.53.0
+

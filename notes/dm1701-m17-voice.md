@@ -1,0 +1,13 @@
+# M17 voice on the DM-1701
+
+The handheld runs Codec2 3200 directly on its STM32F405. In the M17 voice build, select an FM simplex VFO. The mode label reads M17, receive starts automatically, and the physical PTT keys the microphone at the lowest power setting. Each stream identifies the station using the source address compiled into the private image. Releasing PTT queues the stream end and returns the handset to receive. The firmware uses the radio's normal transmit checks and a 30-second maximum transmission.
+
+The encoder and decoder come from the M17 Project's Codec2-mod revision `7c334283794fa6304dc014f12df70afc8393143a`. The separately compiled library carries LGPL-2.1. The lab patch and glue use MIT. Keep the library source and corresponding relinkable objects available when redistributing a linked image under the library's terms. The private build also contains this unit's station identity and the separately recovered stock codec. [Codec2-mod source and license](https://github.com/M17-Project/Codec2-mod/tree/7c334283794fa6304dc014f12df70afc8393143a) · [M17 protocol](https://github.com/M17-Project/M17_spec).
+
+## Bench results on 2026-11-29
+
+The host reference transported 75 M17 voice frames and recovered all 1,200 Codec2 bytes. A separate host run exercised the firmware's actual audio callbacks, frame packer, 144-symbol modem chunks, receive decoder and speaker callbacks. The first 24,000 recovered PCM samples matched the Codec2 reference decoder output for the same input.
+
+The first installed voice build was `f6f81b17`, private image SHA-256 `cb065e075463249372a3609fe690aac64de93c16063644deca472b5c29e3dd6e`. All 976 application blocks completed. Two post-boot calibration readbacks matched the private backup. At 425.525 MHz, the radio received 73 of 75 frames at +40 dB LibreSDR gain. Its audio task played all 146 accepted 20 ms speech blocks without queue or DMA drops. A second run at +45 dB acquired 61 frames before losing the stream. The unplugged speaker reproduced the two opening words of a separate phrase that the operator identified blind. Its three closing digits were inaudible. The independent SDR observer recovered all 82 frames of that phrase.
+
+In the reverse direction the unplugged DM-1701 used its built-in microphone and physical PTT. Across the room, the LibreSDR on A RX2, 0 dB gain, received a complete voice stream including its end. GNU Radio decoded 153 frames. Codec2 produced 6.12 seconds of audio at 8 kHz, and local speech recognition recovered speech, including spoken digits and a phonetic word. The recording, station identifier and transcript stay in the private bench folder.
