@@ -38,6 +38,8 @@ The script applies the additional [operating controls patch](../firmware/radiofo
 
 The lab Python suite passed 16 cases. The UI simulator passed 17 M17 flows, including both ways of stepping power and access to VOX. The M17 radio-core simulator passed 42 checks. It exercised all fake-board power presets, continued past 30 seconds with a longer configured timeout, stopped at 45 seconds, and continued beyond ten simulated minutes with timeout Off. It also verified physical release, monitor and volume changes without stopping RX, safe VOX upgrade defaults, and the finite diagnostic's cap. The legacy diagnostic PTT and RX suites passed 45 and 26 checks.
 
+The full RadioFoundry host suite also exited 0 with tshark reading captures from standard input. Its optional private Tier III replay and SNMP MIB validation were skipped because the inputs were unavailable. The firmware document-link and translation checks passed.
+
 The actual Codec2 microphone-to-speaker and link-filter host loop processed 104 microphone blocks and 53 voice frames with zero dropped audio blocks. It also checked the CAN bypass in monitor. No higher-power RF output, duration, VOX triggering or RF performance is asserted from the host simulation.
 
 ## Installation verification
