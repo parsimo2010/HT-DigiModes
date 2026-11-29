@@ -1,0 +1,2 @@
+# git-format-patch uses leading spaces on context lines, including blank lines and tab-indented code.
+firmware/radiofoundry/*.patch -whitespace

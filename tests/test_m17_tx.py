@@ -48,6 +48,16 @@ class BurstTests(unittest.TestCase):
             with self.subTest(length=len(bad)), self.assertRaises(ValueError):
                 m17_tx.burst_symbols("AB1CDE", "@ALL", voice=bad)
 
+    def test_nonzero_can_in_link_and_lich(self):
+        link = bytes.fromhex("ffffffffffff00001f245d510683") + bytes(14)
+        lsf = link + m17.crc16(link).to_bytes(2, "big")
+        result = m17_tx.burst_symbols("AB1CDE", "@ALL", can=13)
+        self.assertEqual(result[192:384], m17.symbols(m17.link_setup_bits(link)))
+        self.assertEqual(result[768:960], m17.symbols(m17.stream_bits(lsf[10:15], 2, 2, bytes(range(16)))))
+        for invalid in (-1, 16):
+            with self.assertRaises(ValueError):
+                m17_tx.burst_symbols("AB1CDE", "@ALL", can=invalid)
+
     def test_extended_preamble_preserves_all_frames(self):
         normal = m17_tx.burst_symbols("AB1CDE", "@ALL")
         extended = m17_tx.burst_symbols("AB1CDE", "@ALL", 280)

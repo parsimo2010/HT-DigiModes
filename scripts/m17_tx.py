@@ -31,13 +31,15 @@ def address(text):
     return number.to_bytes(6, "big")
 
 
-def burst_symbols(source, destination, preamble_ms=40, voice=None):
+def burst_symbols(source, destination, preamble_ms=40, voice=None, *, can=0):
     if preamble_ms not in (40, 280):
         raise ValueError("supported preamble durations are 40 and 280 ms")
     if voice is not None and (not voice or len(voice) % 16 or len(voice) > 4000):
         raise ValueError("provide 1 to 250 complete pairs of 8-byte Codec2 3200 frames")
+    if not 0 <= can <= 15:
+        raise ValueError("M17 CAN must be 0–15")
     content = PAYLOAD * FRAMES if voice is None else voice
-    stream_type = 3 if voice is None else 5
+    stream_type = (can << 7) | (3 if voice is None else 5)
     link = address(destination) + address(source) + stream_type.to_bytes(2, "big") + bytes(14)
     lsf = link + m17.crc16(link).to_bytes(2, "big")
     burst = [3, -3] * (SYMBOL_RATE * preamble_ms // 2000) + m17.symbols(m17.link_setup_bits(link))
@@ -50,7 +52,7 @@ def burst_symbols(source, destination, preamble_ms=40, voice=None):
     return burst
 
 
-def discriminator(source, destination, rate, preamble_ms=40, voice=None):
+def discriminator(source, destination, rate, preamble_ms=40, voice=None, *, can=0):
     """RRC-shaped deviation in Hz, with short zero-deviation guards."""
     import numpy as np
 
@@ -74,14 +76,14 @@ def discriminator(source, destination, rate, preamble_ms=40, voice=None):
     taps *= sps / taps.sum()
     # Polyphase pulse shaping avoids a dense 960 ksample/s convolution.
     from scipy.signal import upfirdn
-    deviation = upfirdn(taps, np.asarray(burst_symbols(source, destination, preamble_ms, voice), dtype=float), up=sps)
+    deviation = upfirdn(taps, np.asarray(burst_symbols(source, destination, preamble_ms, voice, can=can), dtype=float), up=sps)
     return np.pad(800 * deviation, rate // 100)
 
 
-def waveform(source, destination, rate, preamble_ms=40, voice=None):
+def waveform(source, destination, rate, preamble_ms=40, voice=None, *, can=0):
     import numpy as np
 
-    deviation = discriminator(source, destination, rate, preamble_ms, voice)
+    deviation = discriminator(source, destination, rate, preamble_ms, voice, can=can)
     iq = (0.25 * np.exp(2j * np.pi * np.cumsum(deviation) / rate)).astype("<c8")
     # Taper RF amplitude over the first and last millisecond inside the guards.
     edge = np.sin(np.linspace(0, np.pi / 2, rate // 1000))**2
@@ -176,6 +178,7 @@ def main():
     parser.add_argument("--source", help="actual station callsign for live RF")
     parser.add_argument("--voice-bits", type=Path, help="paired 8-byte Codec2 3200 frames for a voice stream")
     parser.add_argument("--destination", default="@ALL")
+    parser.add_argument("--can", type=int, choices=range(16), default=0, help="M17 Channel Access Number (0–15)")
     parser.add_argument("--preamble-ms", type=int, choices=(40, 280), default=40,
                         help="use 280 ms to check for a weak or missing start of transmission")
     parser.add_argument("--frequency-hz", type=int)
@@ -197,7 +200,7 @@ def main():
     try:
         voice = args.voice_bits.read_bytes() if args.voice_bits else None
         content = PAYLOAD * FRAMES if voice is None else voice
-        iq = waveform(args.source or "AB1CDE", args.destination, TX_RATE, args.preamble_ms, voice)
+        iq = waveform(args.source or "AB1CDE", args.destination, TX_RATE, args.preamble_ms, voice, can=args.can)
     except ValueError as exc:
         parser.error(str(exc))
     if args.transmit_once:
