@@ -1,0 +1,537 @@
+From a1b6fc4c0b59cb1d7bbfa64f616698e14fc246f3 Mon Sep 17 00:00:00 2001
+From: HT DigiModes Lab <lab@localhost>
+Date: Sun, 29 Nov 2026 20:44:14 +0000
+Subject: [PATCH] Timestamp the samples returned by each baseband read
+
+---
+ core/debuglink/debuglink_air.c         | 24 ++++++++++--------
+ core/radio/radio_sm.c                  |  7 +++---
+ docs/spec/air-interface.md             |  3 +++
+ drivers/modem/hrc7000/hrc7000_air.c    | 19 +++++++++-----
+ drivers/modem/hrc7000/hrc7000_air.h    |  3 +--
+ drivers/modem/hrc_common/hrc6000_air.c | 19 +++++++++-----
+ drivers/modem/hrc_common/hrc6000_air.h |  3 +--
+ hal/hal_baseband.h                     | 10 +++++---
+ platform/hrc7000/dmr_glue.c            |  8 +++---
+ platform/stm32f4/hrc/dmr_glue.c        | 11 +++-----
+ tests/host/airSoftmodemTest.c          |  2 +-
+ tests/host/hrc6000AirTest.c            | 35 ++++++++++++++++++++------
+ tests/host/hrc7000AirTest.c            | 17 +++++++------
+ tests/host/radioCoreTest.c             | 26 +++++++++++++------
+ 14 files changed, 116 insertions(+), 71 deletions(-)
+
+diff --git a/core/debuglink/debuglink_air.c b/core/debuglink/debuglink_air.c
+index e74e6f03..9d12d51c 100644
+--- a/core/debuglink/debuglink_air.c
++++ b/core/debuglink/debuglink_air.c
+@@ -29,7 +29,7 @@ typedef struct {
+ 
+ static const debuglink_air_core_t *core;
+ static rx_mem_t *mem;
+-static bool tap_on, open_on, entered, keyed, want_soft;
++static bool tap_on, tap_seen, open_on, entered, keyed, want_soft;
+ static uint8_t tap_bits = 16, tap_shift;
+ static uint32_t tap_seq, tap_next_us, tap_gaps;
+ 
+@@ -79,7 +79,7 @@ static void give_radio(void)
+ static size_t tap_start(const uint8_t *req, uint16_t len, uint8_t *out)
+ {
+ 	const hal_baseband_t *bb = board.baseband;
+-	if (bb == NULL || bb->rx_start == NULL) {
++	if (bb == NULL || bb->rx_start == NULL || bb->rx_read == NULL || bb->rx_stop == NULL) {
+ 		return status(out, DL_ST_UNAVAILABLE);
+ 	}
+ 	if (len != 2 || (req[0] != 8 && req[0] != 16) || req[1] > 15) {
+@@ -101,7 +101,8 @@ static size_t tap_start(const uint8_t *req, uint16_t len, uint8_t *out)
+ 	tap_shift = req[1];
+ 	tap_seq = 0;
+ 	tap_gaps = 0;
+-	tap_next_us = bb->rx_time_us();
++	tap_next_us = 0;
++	tap_seen = false;
+ 	dlog("debuglink: air tap on, %u bit", (unsigned)tap_bits);
+ 	out[0] = DL_ST_OK;
+ 	put32(out + 1, bb->rx_rate_hz);
+@@ -124,15 +125,18 @@ static size_t tap_read(uint8_t *out, size_t cap)
+ 	uint8_t *at = out + 16 + ((uintptr_t)(out + 16) & 1u);
+ 	size_t room = cap - 17u;
+ 	uint16_t max = (uint16_t)(room / 2u);	// read as 16 bit either way: 8 bit replies are half full
+-	uint32_t t = bb->rx_time_us();
++	uint32_t t = tap_next_us;
+ 	int16_t *s = (int16_t *)(void *)at;
+-	uint16_t n = bb->rx_read(s, max);
+-	int32_t late = (int32_t)(t - tap_next_us);
+-	int32_t per_us = (int32_t)(1000000u / bb->rx_rate_hz);
+-	if (late > per_us || late < -per_us) {
+-		tap_gaps++;
++	uint16_t n = bb->rx_read(s, max, &t);
++	if (n != 0) {
++		int32_t late = (int32_t)(t - tap_next_us);
++		int32_t per_us = (int32_t)(1000000u / bb->rx_rate_hz);
++		if (tap_seen && (late > per_us || late < -per_us)) {
++			tap_gaps++;
++		}
++		tap_next_us = t + (uint32_t)((uint64_t)n * 1000000u / bb->rx_rate_hz);
++		tap_seen = true;
+ 	}
+-	tap_next_us = t + (uint32_t)((uint64_t)n * 1000000u / bb->rx_rate_hz);
+ 	out[0] = DL_ST_OK;
+ 	put32(out + 1, tap_seq);
+ 	put32(out + 5, t);
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index d1e692c3..dc4598d1 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -7723,7 +7723,7 @@ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	}
+ 	if (!sm->m17_rx_open) {
+ 		if (sm->m17_rx_wait_release || keys != M17_ARM || !m17_vfo(sm) || sm->air_bench || bb == NULL ||
+-		    !bb->now_us || !bb->rx_time_us || !bb->rx_stop || !air_softmodem_rx_fit(&m17_rx_profile, bb))
++		    !bb->now_us || !bb->rx_stop || !air_softmodem_rx_fit(&m17_rx_profile, bb))
+ 			return;
+ 		sm->m17_rx_wait_release = true;
+ 		activity(sm, now_ms);
+@@ -7749,11 +7749,10 @@ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	// Up to 128 samples per 10 ms tick services an 8 kHz tap with headroom. If work ran long,
+ 	// leave the next slice queued in the tap rather than trying to drain it from this tick.
+ 	for (unsigned batch = 0; batch < SLICES_PER_TICK; batch++) {
+-		uint16_t n = bb->rx_read(pcm, SLICE_SAMPLES);
++		uint32_t t;
++		uint16_t n = bb->rx_read(pcm, SLICE_SAMPLES, &t);
+ 		if (!n)
+ 			break;
+-		// Read the time after the copy so the first block uses the newly established sample clock.
+-		uint32_t t = bb->rx_time_us() - n * (1000000u / bb->rx_rate_hz);
+ 		m17_pcm_feed(&m17_receiver, pcm, n, t);
+ 		read = true;
+ 		uint32_t work_us = bb->now_us() - start_us;
+diff --git a/docs/spec/air-interface.md b/docs/spec/air-interface.md
+index 6456b74e..cfbcc9b1 100644
+--- a/docs/spec/air-interface.md
++++ b/docs/spec/air-interface.md
+@@ -133,6 +133,9 @@ where the provider needs whole chunks.
+ 
+ `hal_baseband_t` describes a board's taps: rate (8 kHz or more), band, scale in counts per kHz when known, start,
+ read or write, stop, and the sample clock. The isolation rules of section 3 hold while a tap runs.
++For a timed read the driver returns the sample count and the first sample's timestamp together. A read stops
++before the next independently stamped buffer, so its timestamp can show any gap between buffers. A read with
++no samples does not produce a timestamp.
+ 
+ `air_softmodem` turns a receive tap into the receive half of a provider, for any 2- or 4-level profile the tap's
+ band carries (`air_softmodem_rx_fit`: the band must reach a little past half the symbol rate and, for four levels,
+diff --git a/drivers/modem/hrc7000/hrc7000_air.c b/drivers/modem/hrc7000/hrc7000_air.c
+index a2fab0cc..7be447fa 100644
+--- a/drivers/modem/hrc7000/hrc7000_air.c
++++ b/drivers/modem/hrc7000/hrc7000_air.c
+@@ -410,7 +410,7 @@ bool hrc7000_air_tap_start(hrc7000_air_t *a)
+ 	return true;
+ }
+ 
+-uint16_t hrc7000_air_tap_read(hrc7000_air_t *a, int16_t *buf, uint16_t max)
++uint16_t hrc7000_air_tap_read(hrc7000_air_t *a, int16_t *buf, uint16_t max, uint32_t *first_us)
+ {
+ 	if (!a->tap) {
+ 		return 0;
+@@ -420,6 +420,18 @@ uint16_t hrc7000_air_tap_read(hrc7000_air_t *a, int16_t *buf, uint16_t max)
+ 	if (n > max) {
+ 		n = max;
+ 	}
++	if (!n) {
++		return 0;
++	}
++	if (first_us != NULL) {
++		// Stamp and samples belong to the same published half. A gap between halves
++		// must remain visible to the consumer even when both halves are queued.
++		uint32_t left = HALF - t % HALF;
++		if (n > left) {
++			n = left;
++		}
++		*first_us = sample_time(a, t);
++	}
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		buf[i] = a->buf->ring[(t + i) % HRC7000_AIR_RING];
+ 	}
+@@ -428,11 +440,6 @@ uint16_t hrc7000_air_tap_read(hrc7000_air_t *a, int16_t *buf, uint16_t max)
+ 	return (uint16_t)n;
+ }
+ 
+-uint32_t hrc7000_air_tap_time(const hrc7000_air_t *a)
+-{
+-	return sample_time(a, a->tail);
+-}
+-
+ void hrc7000_air_tap_stop(hrc7000_air_t *a)
+ {
+ 	lock(a);
+diff --git a/drivers/modem/hrc7000/hrc7000_air.h b/drivers/modem/hrc7000/hrc7000_air.h
+index e0f889fa..ead57d5d 100644
+--- a/drivers/modem/hrc7000/hrc7000_air.h
++++ b/drivers/modem/hrc7000/hrc7000_air.h
+@@ -139,8 +139,7 @@ void hrc7000_air_init(hrc7000_air_t *a, hrc7000_t *dev, const hrc7000_dmr_ops_t
+ 
+ // The tap (hal_baseband_t receive). The chip in DMR with the slot engine halted (task level)
+ bool hrc7000_air_tap_start(hrc7000_air_t *a);
+-uint16_t hrc7000_air_tap_read(hrc7000_air_t *a, int16_t *buf, uint16_t max);
+-uint32_t hrc7000_air_tap_time(const hrc7000_air_t *a);	// the next sample rx_read gives
++uint16_t hrc7000_air_tap_read(hrc7000_air_t *a, int16_t *buf, uint16_t max, uint32_t *first_us);
+ // The copy set-up undone: the chip back in DMR receive (WORK_MODE through FM to DMR, the mask and band bits as they
+ // were). The board restarts the slot engine after it
+ void hrc7000_air_tap_stop(hrc7000_air_t *a);
+diff --git a/drivers/modem/hrc_common/hrc6000_air.c b/drivers/modem/hrc_common/hrc6000_air.c
+index c361a545..866b2afd 100644
+--- a/drivers/modem/hrc_common/hrc6000_air.c
++++ b/drivers/modem/hrc_common/hrc6000_air.c
+@@ -766,7 +766,7 @@ bool hrc6000_air_tap_start(hrc6000_air_t *a)
+ 	return true;
+ }
+ 
+-uint16_t hrc6000_air_tap_read(hrc6000_air_t *a, int16_t *buf, uint16_t max)
++uint16_t hrc6000_air_tap_read(hrc6000_air_t *a, int16_t *buf, uint16_t max, uint32_t *first_us)
+ {
+ 	if (!a->tap) {
+ 		return 0;
+@@ -776,6 +776,18 @@ uint16_t hrc6000_air_tap_read(hrc6000_air_t *a, int16_t *buf, uint16_t max)
+ 	if (n > max) {
+ 		n = max;
+ 	}
++	if (!n) {
++		return 0;
++	}
++	if (first_us != NULL) {
++		// The unread half is owned by this reader until tail advances. Do not use the
++		// stamp for the half at the new tail, which may not have been published yet.
++		uint32_t left = HALF - t % HALF;
++		if (n > left) {
++			n = left;
++		}
++		*first_us = sample_time(a, t);
++	}
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		buf[i] = a->buf->ring[(t + i) % HRC6000_AIR_RING];
+ 	}
+@@ -784,11 +796,6 @@ uint16_t hrc6000_air_tap_read(hrc6000_air_t *a, int16_t *buf, uint16_t max)
+ 	return (uint16_t)n;
+ }
+ 
+-uint32_t hrc6000_air_tap_time(const hrc6000_air_t *a)
+-{
+-	return sample_time(a, a->rtail);
+-}
+-
+ void hrc6000_air_tap_stop(hrc6000_air_t *a, bool chip)
+ {
+ 	lock(a);
+diff --git a/drivers/modem/hrc_common/hrc6000_air.h b/drivers/modem/hrc_common/hrc6000_air.h
+index 46f23c92..041fe133 100644
+--- a/drivers/modem/hrc_common/hrc6000_air.h
++++ b/drivers/modem/hrc_common/hrc6000_air.h
+@@ -222,8 +222,7 @@ void hrc6000_air_poll(hrc6000_air_t *a);
+ 
+ // The tap (hal_baseband_t receive): the chip in DMR with the slot engine halted, no session (task level)
+ bool hrc6000_air_tap_start(hrc6000_air_t *a);
+-uint16_t hrc6000_air_tap_read(hrc6000_air_t *a, int16_t *buf, uint16_t max);
+-uint32_t hrc6000_air_tap_time(const hrc6000_air_t *a);	// the next sample tap_read gives
++uint16_t hrc6000_air_tap_read(hrc6000_air_t *a, int16_t *buf, uint16_t max, uint32_t *first_us);
+ // The chip back in the DMR receive set-up (chip; else left as it is: the board has it in another mode)
+ void hrc6000_air_tap_stop(hrc6000_air_t *a, bool chip);
+ 
+diff --git a/hal/hal_baseband.h b/hal/hal_baseband.h
+index c60a52fb..ebdc5fe9 100644
+--- a/hal/hal_baseband.h
++++ b/hal/hal_baseband.h
+@@ -21,8 +21,11 @@ typedef struct {
+ 	uint16_t rx_lo_hz, rx_hi_hz;	// the tap's -3 dB band; rx_lo_hz 0 = DC coupled
+ 	uint16_t rx_counts_per_khz;	// 0 unknown
+ 	bool (*rx_start)(void);
+-	// Up to max samples (frames x rx_channels) received since the last call; the board buffers 60 ms or more
+-	uint16_t (*rx_read)(int16_t *buf, uint16_t max);
++	// Up to max samples (frames x rx_channels); the board buffers 60 ms or more.
++	// When first_us is non-NULL, a nonempty read stamps its first sample (wrapping microseconds) and
++	// does not span blocks stamped independently, so a discontinuity cannot be hidden inside a read.
++	// An empty read leaves first_us unchanged.
++	uint16_t (*rx_read)(int16_t *buf, uint16_t max, uint32_t *first_us);
+ 	void (*rx_stop)(void);
+ 	// Transmit: samples to the modulator, signed 16 bit
+ 	uint32_t tx_rate_hz;
+@@ -32,9 +35,8 @@ typedef struct {
+ 	// Queue n samples; returns how many it took (the board buffers 60 ms or more and holds the last value when dry)
+ 	uint16_t (*tx_write)(const int16_t *buf, uint16_t n);
+ 	void (*tx_stop)(void);
+-	// The sample clock in microseconds (wraps); rx_read's first sample of the next call is at rx_time_us()
++	// The clock in microseconds (wraps), on the same timebase as rx_read
+ 	uint32_t (*now_us)(void);
+-	uint32_t (*rx_time_us)(void);
+ } hal_baseband_t;
+ 
+ #endif
+diff --git a/platform/hrc7000/dmr_glue.c b/platform/hrc7000/dmr_glue.c
+index 9a70cc18..e1b2f6f6 100644
+--- a/platform/hrc7000/dmr_glue.c
++++ b/platform/hrc7000/dmr_glue.c
+@@ -685,7 +685,10 @@ HRC_FLASHFUNC static bool tap_start(void)
+ 	return true;
+ }
+ 
+-HRC_FLASHFUNC static uint16_t tap_read(int16_t *buf, uint16_t max) { return air_on ? hrc7000_air_tap_read(AIR, buf, max) : 0; }
++HRC_FLASHFUNC static uint16_t tap_read(int16_t *buf, uint16_t max, uint32_t *first_us)
++{
++	return air_on ? hrc7000_air_tap_read(AIR, buf, max, first_us) : 0;
++}
+ 
+ HRC_FLASHFUNC static void tap_stop(void)
+ {
+@@ -697,14 +700,11 @@ HRC_FLASHFUNC static void tap_stop(void)
+ 	air_give();
+ }
+ 
+-HRC_FLASHFUNC static uint32_t tap_time(void) { return air_on ? hrc7000_air_tap_time(AIR) : hrc_micros(); }
+-
+ // The receive copy on the RF chip's DMR output (modem-hrc7000.md 10.1); no transmit path from the MCU
+ const hal_baseband_t hrc_baseband = {
+ 	.rx_rate_hz = HRC7000_AIR_RATE_HZ, .rx_channels = 1, .rx_lo_hz = HRC7000_AIR_RX_LO_HZ,
+ 	.rx_hi_hz = HRC7000_AIR_RX_HI_HZ, .rx_counts_per_khz = 0, .rx_start = tap_start, .rx_read = tap_read,
+ 	.rx_stop = tap_stop, .tx_start = NULL, .tx_write = NULL, .tx_stop = NULL, .now_us = air_now_us,
+-	.rx_time_us = tap_time,
+ };
+ 
+ HRC_FLASHFUNC void hrc_air_stats(hrc7000_air_stats_t *st)
+diff --git a/platform/stm32f4/hrc/dmr_glue.c b/platform/stm32f4/hrc/dmr_glue.c
+index e1f68c19..0f534adc 100644
+--- a/platform/stm32f4/hrc/dmr_glue.c
++++ b/platform/stm32f4/hrc/dmr_glue.c
+@@ -1116,9 +1116,9 @@ static bool tap_start(void)
+ 	return true;
+ }
+ 
+-static uint16_t tap_read(int16_t *buf, uint16_t max)
++static uint16_t tap_read(int16_t *buf, uint16_t max, uint32_t *first_us)
+ {
+-	return air_on ? hrc6000_air_tap_read(AIR, buf, max) : 0;
++	return air_on ? hrc6000_air_tap_read(AIR, buf, max, first_us) : 0;
+ }
+ 
+ static void tap_stop(void)
+@@ -1139,17 +1139,12 @@ static void tap_stop(void)
+ 	}
+ }
+ 
+-static uint32_t tap_time(void)
+-{
+-	return air_on ? hrc6000_air_tap_time(AIR) : now_us(NULL);
+-}
+-
+ // The HR_C6000's FM receive RAM in the copy set-up (modem-hrc6000.md 10.6); no transmit path from the MCU
+ const hal_baseband_t stm32_hrc_baseband = {
+ 	.rx_rate_hz = HRC6000_AIR_COPY_HZ, .rx_channels = 1, .rx_lo_hz = HRC6000_AIR_COPY_LO_HZ,
+ 	.rx_hi_hz = HRC6000_AIR_COPY_HI_HZ, .rx_counts_per_khz = HRC6000_AIR_COPY_COUNTS_PER_KHZ, .rx_start = tap_start,
+ 	.rx_read = tap_read, .rx_stop = tap_stop, .tx_start = NULL, .tx_write = NULL, .tx_stop = NULL,
+-	.now_us = air_now_us, .rx_time_us = tap_time,
++	.now_us = air_now_us,
+ };
+ 
+ hrc_t *stm32_hrc_copy_chip(void)
+diff --git a/tests/host/airSoftmodemTest.c b/tests/host/airSoftmodemTest.c
+index b65b84b8..e6f4c641 100644
+--- a/tests/host/airSoftmodemTest.c
++++ b/tests/host/airSoftmodemTest.c
+@@ -281,7 +281,7 @@ static void testFit(void)
+ 	bb.rx_hi_hz = 3400;
+ 	CHECK(air_softmodem_rx_fit(&p, &bb) == 0, "no tap functions: no fit");
+ 	bb.rx_start = (bool (*)(void))abort;
+-	bb.rx_read = (uint16_t (*)(int16_t *, uint16_t))abort;
++	bb.rx_read = (uint16_t (*)(int16_t *, uint16_t, uint32_t *))abort;
+ 	CHECK(air_softmodem_rx_fit(&p, &bb) == (AIR_FIT_RX | AIR_FIT_SOFT), "8 kHz DC coupled tap carries P25");
+ 	bb.rx_hi_hz = 2500;
+ 	CHECK(air_softmodem_rx_fit(&p, &bb) == 0, "a tap cut at 2.5 kHz can't carry 4800 symbols/s");
+diff --git a/tests/host/hrc6000AirTest.c b/tests/host/hrc6000AirTest.c
+index 87ee47bf..f1b5ea27 100644
+--- a/tests/host/hrc6000AirTest.c
++++ b/tests/host/hrc6000AirTest.c
+@@ -1142,7 +1142,7 @@ static void test_copy(void)
+ 	CHECK(!hrc6000_air_open(AIR, &q, on_event, NULL));
+ 	smg.refuse = false;
+ 
+-	// The tap: the same halves to a reader, with the time of the next sample; no session beside it
++	// The tap returns the timestamp of the samples read, even across timer wrap and an empty ring.
+ 	fresh();
+ 	fm_ram = true;
+ 	copy_next = 0;
+@@ -1150,17 +1150,36 @@ static void test_copy(void)
+ 	regs[4][0x81] = 0x19;
+ 	hrc6000_air_init(AIR, &dev, &ops, BUF, &sm_mem, &tap);
+ 	int16_t rd[300];
+-	CHECK(hrc6000_air_tap_read(AIR, rd, 300) == 0);
++	uint32_t stamp = 123u;
++	CHECK(hrc6000_air_tap_read(AIR, rd, 300, &stamp) == 0 && stamp == 123u);
++	t_us = UINT32_MAX - 90000u;
+ 	CHECK(hrc6000_air_tap_start(AIR));
+ 	CHECK(!hrc6000_air_tap_start(AIR) && !hrc6000_air_open(AIR, &p, on_event, NULL));
+ 	CHECK(last_write(4, 0x10) == 0x80);
+ 	copy_half(0, false);
+ 	copy_half(1, false);
+-	CHECK(hrc6000_air_tap_time(AIR) == t_us - 255u * 125u);
+-	CHECK(hrc6000_air_tap_read(AIR, rd, 100) == 100 && rd[0] == (int16_t)(256 - 3000) && rd[99] == (int16_t)(355 - 3000));
+-	CHECK(hrc6000_air_tap_time(AIR) == t_us - 155u * 125u);
+-	CHECK(hrc6000_air_tap_read(AIR, rd, 300) == 156 && rd[155] == (int16_t)(511 - 3000));
+-	CHECK(hrc6000_air_tap_read(AIR, rd, 300) == 0);
++	uint32_t expected = t_us - 255u * 125u;
++	for (unsigned part = 0; part < 4; part++) {
++		CHECK(hrc6000_air_tap_read(AIR, rd, 64, &stamp) == 64 && stamp == expected);
++		CHECK(rd[0] == (int16_t)(256 + part * 64 - 3000) &&
++		      rd[63] == (int16_t)(319 + part * 64 - 3000));
++		expected += 64u * 125u;
++	}
++	stamp = 123u;
++	CHECK(hrc6000_air_tap_read(AIR, rd, 300, &stamp) == 0 && stamp == 123u);
++
++	// Drain a queued pair across the clock wrap. A timed read never crosses the half boundary
++	// even if there is room for both, and a dropped half still advances the next received stamp.
++	copy_half(0, false);
++	copy_half(1, false);
++	copy_half(0, false);
++	CHECK(AIR->st.overruns == 1);
++	CHECK(hrc6000_air_tap_read(AIR, rd, 300, &stamp) == 256 && stamp == expected);
++	expected += 32000u;
++	CHECK(hrc6000_air_tap_read(AIR, rd, 300, &stamp) == 256 && stamp == expected);
++	copy_half(1, false);
++	CHECK(hrc6000_air_tap_read(AIR, rd, 300, &stamp) == 256 && stamp == expected + 64000u);
++	CHECK(rd[0] == (int16_t)(1280 - 3000));
+ 	nx = 0;
+ 	hrc6000_air_tap_stop(AIR, true);
+ 	CHECK(last_write(4, 0x34) == 0xE4 && last_write(4, 0x81) == 0x19 && last_write(4, 0x10) == dev.chip->dmr_mode(false));
+@@ -1350,7 +1369,7 @@ static void test_copy_watchdog(void)
+ 	copy_half(0, false);
+ 	copy_half(1, false);
+ 	int16_t rd[HRC6000_AIR_COPY_HALF];
+-	CHECK(hrc6000_air_tap_read(AIR, rd, HRC6000_AIR_COPY_HALF) == HRC6000_AIR_COPY_HALF);
++	CHECK(hrc6000_air_tap_read(AIR, rd, HRC6000_AIR_COPY_HALF, NULL) == HRC6000_AIR_COPY_HALF);
+ 	hrc6000_air_tap_stop(AIR, true);
+ 	CHECK(!AIR->copy && lock_depth == 0);
+ 	fm_ram = false;
+diff --git a/tests/host/hrc7000AirTest.c b/tests/host/hrc7000AirTest.c
+index 8b53de1e..b13c23b9 100644
+--- a/tests/host/hrc7000AirTest.c
++++ b/tests/host/hrc7000AirTest.c
+@@ -339,8 +339,8 @@ static void test_tap(void)
+ 		copy_half();
+ 		uint16_t sizes[3] = { (uint16_t)(1 + k % 7), (uint16_t)(100 + k), 600 };
+ 		for (int s = 0; s < 3; s++) {
+-			uint32_t t = hrc7000_air_tap_time(A);
+-			uint16_t n = hrc7000_air_tap_read(A, out, sizes[s]);
++			uint32_t t;
++			uint16_t n = hrc7000_air_tap_read(A, out, sizes[s], &t);
+ 			if (n > 0 && t != sample_t[(uint16_t)out[0]]) {
+ 				times = false;
+ 			}
+@@ -358,11 +358,11 @@ static void test_tap(void)
+ 	copy_half();
+ 	copy_half();
+ 	CHECK(A->st.overruns == 1);
+-	CHECK(hrc7000_air_tap_read(A, out, 600) == 2 * HALF);
++	CHECK(hrc7000_air_tap_read(A, out, 600, NULL) == 2 * HALF);
+ 	CHECK(out[0] == (int16_t)want && out[2 * HALF - 1] == (int16_t)((want + 2 * HALF - 1) & 0x7FFF));
+ 	copy_half();
+-	uint32_t t = hrc7000_air_tap_time(A);
+-	CHECK(hrc7000_air_tap_read(A, out, 600) == HALF);
++	uint32_t t;
++	CHECK(hrc7000_air_tap_read(A, out, 600, &t) == HALF);
+ 	CHECK(out[0] == (int16_t)((want + 3 * HALF) & 0x7FFF) && t == sample_t[(uint16_t)out[0]]);
+ 
+ 	// FM_ADDR_SW naming neither half: nothing taken
+@@ -370,13 +370,14 @@ static void test_tap(void)
+ 	REG(C7_SYS_INTERP_LIST) = C7_SYS_FM_RX;
+ 	hrc7000_air_isr_sys(A);
+ 	REG(C7_SYS_INTERP_LIST) = 0;
+-	CHECK(A->st.no_half == 1 && hrc7000_air_tap_read(A, out, 600) == 0);
++	t = 123u;
++	CHECK(A->st.no_half == 1 && hrc7000_air_tap_read(A, out, 600, &t) == 0 && t == 123u);
+ 
+ 	hrc7000_air_tap_stop(A);
+ 	CHECK(dmr_set_up() && lock_depth == 0 && rf_on == 0);
+ 	CHECK((REG(C7_AUDIO_CONTROL) & C7_AUDIO_FM_PLAY) == 0);	// the board's DMR entry sets its own audio paths
+ 	copy_half();
+-	CHECK(hrc7000_air_tap_read(A, out, 600) == 0);
++	CHECK(hrc7000_air_tap_read(A, out, 600, NULL) == 0);
+ }
+ 
+ static void test_rx_session(void)
+@@ -725,7 +726,7 @@ static void test_copy_watchdog(void)
+ 	CHECK(A->st.copy_restarts == 1 && copy_set_up());
+ 	copy_half();
+ 	int16_t tb[HALF];
+-	CHECK(hrc7000_air_tap_read(A, tb, HALF) == HALF);
++	CHECK(hrc7000_air_tap_read(A, tb, HALF, NULL) == HALF);
+ 	hrc7000_air_tap_stop(A);
+ 	CHECK(dmr_set_up() && lock_depth == 0);
+ }
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 3603514d..98d4b2ff 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -491,33 +491,36 @@ static bool far_on_air(void) { return false; }
+ #if CONFIG_M17_RX_TEST
+ #include "m17/m17_rx.h"
+ static bool tap_enabled, tap_ok = true;
+-static unsigned tap_starts, tap_stops, tap_samples;
+-static uint32_t tap_clock, tap_read_us;
++static unsigned tap_starts, tap_stops, tap_samples, tap_available;
++static uint32_t tap_clock, tap_read_us, tap_gap_us;
+ static bool rx_tap_start(void)
+ {
+ 	tap_starts++;
+ 	tap_samples = 0;
++	tap_available = 128;
++	tap_gap_us = 0;
+ 	return tap_enabled = tap_ok;
+ }
+ static void rx_tap_stop(void) { tap_enabled = false; tap_stops++; }
+-static uint16_t rx_tap_read(int16_t *buf, uint16_t max)
++static uint16_t rx_tap_read(int16_t *buf, uint16_t max, uint32_t *first_us)
+ {
+-	if (!tap_enabled || tap_samples == 128)
++	if (!tap_enabled || tap_samples == tap_available)
+ 		return 0;
+-	uint16_t n = 128 - tap_samples;
++	uint16_t n = tap_available - tap_samples;
+ 	if (n > max)
+ 		n = max;
+ 	for (unsigned i = 0; i < n; i++)
+ 		buf[i] = 17;
++	if (first_us != NULL)
++		*first_us = UINT32_MAX - 4000u + tap_samples * 125u + tap_gap_us;
+ 	tap_samples += n;
+ 	tap_clock += tap_read_us;
+ 	return n;
+ }
+-static uint32_t rx_tap_time(void) { return tap_samples * 125u; }
+ static uint32_t rx_tap_now(void) { return tap_clock; }
+ static const hal_baseband_t fake_baseband = {
+ 	.rx_rate_hz = 8000, .rx_channels = 1, .rx_hi_hz = 3400,
+-	.rx_start = rx_tap_start, .rx_stop = rx_tap_stop, .rx_read = rx_tap_read, .rx_time_us = rx_tap_time,
++	.rx_start = rx_tap_start, .rx_stop = rx_tap_stop, .rx_read = rx_tap_read,
+ 	.now_us = rx_tap_now,
+ };
+ #endif
+@@ -11930,11 +11933,18 @@ static void test_m17_rx(void)
+ 	rx_keys(2);
+ 	CHECK(m17_rx_snapshot(&status) && status.active && status.samples == 128 && status.peak == 17);
+ 	CHECK(status.budget_hits == 1 && status.work_us_max == 7100u); // queued half is processed next tick
++	CHECK(status.gaps == 1); // only the initial decoder gap, even at the sample clock wrap
++	rx_keys(2); // empty read cannot reset the timestamp
++	CHECK(m17_rx_snapshot(&status) && status.samples == 128 && status.gaps == 1);
++	tap_available += 64;
++	tap_gap_us = 32000;
++	rx_keys(2);
++	CHECK(m17_rx_snapshot(&status) && status.samples == 192 && status.gaps == 2); // a real missing half
+ 	req(RREQ_MONITOR, 1);
+ 	CHECK(tap_enabled);
+ 	rx_keys(0);
+ 	CHECK(!tap_enabled && !sm.air_bench && tap_stops == 1 && hw_mode == RADIO_MODE_FM);
+-	CHECK(m17_rx_snapshot(&status) && !status.active && status.samples == 128);
++	CHECK(m17_rx_snapshot(&status) && !status.active && status.samples == 192);
+ 	now = UINT32_MAX - 50;
+ 	rx_keys(2);
+ 	CHECK(tap_enabled && tap_starts == 2);
+-- 
+2.53.0
+
