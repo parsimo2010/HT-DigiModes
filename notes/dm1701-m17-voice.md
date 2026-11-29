@@ -1,5 +1,7 @@
 # M17 voice on the DM-1701
 
+This note records the earlier, hardware-verified bench image. For the new, explicit M17 VFO mode, see the [menu candidate](dm1701-m17-menus.md) and [operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
+
 The handheld runs Codec2 3200 directly on its STM32F405. In the M17 voice build, select an FM simplex VFO. The mode label reads M17, receive starts automatically, and the physical PTT keys the microphone at the lowest power setting. Each stream identifies the station using the source address compiled into the private image. Releasing PTT queues the stream end and returns the handset to receive. The firmware uses the radio's normal transmit checks and a 30-second maximum transmission.
 
 The encoder and decoder come from the M17 Project's Codec2-mod revision `7c334283794fa6304dc014f12df70afc8393143a`. The separately compiled library carries LGPL-2.1. The lab patch and glue use MIT. Keep the library source and corresponding relinkable objects available when redistributing a linked image under the library's terms. The private build also contains this unit's station identity and the separately recovered stock codec. [Codec2-mod source and license](https://github.com/M17-Project/Codec2-mod/tree/7c334283794fa6304dc014f12df70afc8393143a) · [M17 protocol](https://github.com/M17-Project/M17_spec).
@@ -19,7 +21,7 @@ These were functional indoor radiated tests with separate short antennas. One +4
 
 ### Reproducing the private image
 
-Use the initialized RadioFoundry checkout, its submodules and the ARM toolchain in the DM-1701 build notes. The command below creates a fresh detached worktree, applies the lab patches, builds the pinned external Codec2 library, links the firmware, runs the stack check and merges the private stock codec when `STOCK_CSV` is set. Use a new directory outside the lab checkout. Keep the personalized image and station header private. [Linux toolchain](dm1701-build.md) · [Build script](../scripts/build_dm1701_m17.sh).
+Use the initialized RadioFoundry checkout, its submodules and the ARM toolchain in the DM-1701 build notes. The build below uses the lab revision that was pushed before the menu changes. The current main branch builds the menu candidate instead and no longer embeds a callsign. Keep the older personalized image and station header private. [Linux toolchain](dm1701-build.md).
 
 ```bash
 source ~/ht-m17/env.sh
@@ -27,7 +29,9 @@ export RADIOFOUNDRY="$HOME/ht-m17/RadioFoundry"
 export STOCK_CSV="$KIT/radio/radioddity-v0203-csv.bin"
 read -r -p 'Station callsign: ' M17_CALLSIGN
 export M17_CALLSIGN
-scripts/build_dm1701_m17.sh "$HOME/ht-m17/dm1701-m17-private-build"
+git worktree add --detach "$HOME/ht-m17/lab-m17-voice-history" 11ce7a2
+"$HOME/ht-m17/lab-m17-voice-history/scripts/build_dm1701_m17.sh" \
+  "$HOME/ht-m17/dm1701-m17-private-build"
 ```
 
 With the same private inputs and GCC 14.2.1, the fresh build reproduced the installed SHA-256 `b33fc5cdc82a74ac9c8cae6b83a17490294bf0312fd9925359ed1e1c9001b477`. The AnyRoad loader wrote 976 blocks from application base `0x0800C000`. The expected firmware revision booted and two reads of all three factory calibration registers matched the private backup.

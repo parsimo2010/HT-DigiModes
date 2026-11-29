@@ -1,16 +1,18 @@
 # Native Linux bench handoff
 
-**The installed DM-1701 firmware is `1d27b1a3`. Standalone M17 voice and data passed in both directions on 425.525 MHz.** The operator identified the complete phrase from the unplugged speaker, then transmitted a different phrase with normal PTT. The LibreSDR decoded every one of the 114 voice frames and the operator confirmed the recovered words and digits. The six-frame data burst also passed in both directions on this image. [Operating instructions, bench results and repeatable build](dm1701-m17-voice.md).
+**The installed DM-1701 firmware is `67eb376f`.** It booted after an application-only update, and two readbacks matched the saved factory calibration. On-radio menu acceptance and RF testing of this image are next. [Candidate image and checklist](dm1701-m17-menus.md) · [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
+
+## Last RF-verified fallback — 1d27b1a3
+
+**Standalone M17 voice and data passed in both directions on 425.525 MHz on the earlier image.** The operator identified the complete phrase from the unplugged speaker, then transmitted a different phrase with normal PTT. The LibreSDR decoded every one of the 114 voice frames and the operator confirmed the recovered words and digits. The six-frame data burst also passed in both directions on this image. [Operating instructions, bench results and repeatable build](dm1701-m17-voice.md).
 
 The matching private image is `rfoundry_dm1701_m17_voice_codec.bin` in the directory named in `current-voice-stage` under `$(cat "$KIT/radio/m17-trace-current")`. Its SHA-256 is `b33fc5cdc82a74ac9c8cae6b83a17490294bf0312fd9925359ed1e1c9001b477`. A fresh worktree reproduced it byte for byte. The same directory contains the loader preview, write log, calibration readback, voice counters and SDR recordings. The prior data RX and TX builds and the original stock recovery kit remain available privately. [Data receiver record](dm1701-m17-rx.md) · [Original transmitter record](dm1701-m17-first-rf.md).
 
-## Next session — M17 setup menus and operator guide
+## Next session — test the DM-1701 menu candidate
 
-With basic M17 voice and data verified, the operator’s next priority is to make the DM-1701 configurable as an M17 radio from its front panel. Add an easy-to-find M17 settings menu. The station callsign is a concrete starting point because the current build sets it when compiling the private image. Existing DMR settings such as **DMR ID** can stay if the firmware still supports the corresponding DMR functionality.
+The menu image was built twice with matching checksums and installed on the lab handset. Start with the [candidate record and checklist](dm1701-m17-menus.md) and the [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
 
-Update the operator guide alongside the menu changes. For each new item, give its exact menu path and on-screen label, explain what it controls, and show how to use it when setting up the radio for an M17 call.
-
-The installed image predates this work. It uses an FM simplex VFO as the M17 entry point and takes its station callsign at build time. A menu label by itself is not evidence that a mode works. Check the actual FM, DMR and NXDN paths, and keep the installed image as the bench fallback during menu development.
+The hardware-verified fallback above used an FM simplex VFO as the M17 entry point and took its station callsign at build time. The candidate has a separate M17 VFO mode, accepts a callsign from the keypad, and leaves FM, DMR and NXDN selectable. M17 now stops or refuses scan and dual watch. The first lab pass on the candidate should confirm keypad persistence and lockout behavior, then repeat the earlier RF tests and smoke-test the other modes.
 
 ## Historical setup and known reference replay
 
@@ -44,7 +46,7 @@ python3 scripts/m17_rx.py --iq "$KIT/rf/m17-rf-burst.cf32" --rate 960000 --secon
   --carrier-offset-hz=-750 --check-ramp --expect-frames 6
 ```
 
-Expect six payloads and SHA-256 `6c6b011011c3e8b3086372c9e52bdc83294796bf7b9150ab099e9314052c106f`. For a live repeat after separately restoring the TX fallback, use the qualified B210 image from the kit, USB 3, channel A RX2, 960 ksample/s and 0 dB receive gain. The −750 Hz correction worked for the earlier capture. A new capture can establish the current offset. [SDR qualification](../hardware/libresdr/qualification.md).
+Expect six payloads and SHA-256 `6c6b011011c3e8b3086372c9e52bdc83294796bf7b9150ab099e9314052c106f`. For a live repeat after separately restoring the historical TX fallback, use the qualified B210 image from the kit, USB 3, channel A RX2, 960 ksample/s and 0 dB receive gain. The −750 Hz correction worked for the earlier capture. A new capture can establish the current offset. [SDR qualification](../hardware/libresdr/qualification.md).
 
 The kit includes the receive-only helper used for the successful run. In one terminal, choose a fresh capture name and run:
 

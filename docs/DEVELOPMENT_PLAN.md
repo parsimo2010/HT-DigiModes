@@ -3,7 +3,7 @@
 **Project:** M17 on-device firmware + host-assisted RADE BBFM  
 **Prepared:** 2026-11-24  
 **Audience:** Radio owner and Codex engineering agent  
-**Status:** Standalone DM-1701 M17 voice and six-frame data tests passed in both directions on native Linux on 2026-11-29. [Installed firmware and evidence](../notes/dm1701-m17-voice.md).
+**Status:** Standalone DM-1701 M17 voice and six-frame data tests passed in both directions on native Linux on 2026-11-29. [Earlier firmware and RF evidence](../notes/dm1701-m17-voice.md).
 
 **Recommended first development target:** Baofeng DM-1701  
 **Second target:** operator-confirmed DM-1801 Pro, board revision and cable still unverified.
@@ -26,7 +26,7 @@ The LibreSDR is the **reference RF source, receiver and measurement instrument**
 1. **Carry the established transmitter to native Linux.** The DM-1701 already sends a complete data burst using the HR_C6000. GNU Radio decoded six of six frames at 425.525 MHz with a −750 Hz receiver correction. Use the private reference capture as a quick installation check on the new host. [Bench evidence](../notes/dm1701-m17-first-rf.md) and [Linux handoff](../notes/next-session.md).
 2. **Handheld receive.** The DM-1701 verified all 96 expected data bytes on live RF from the LibreSDR.
 3. **Standalone voice.** The installed DM-1701 encoded its microphone on PTT and decoded M17 to its speaker. The operator confirmed intelligible speech in each direction. [Measurements](../notes/dm1701-m17-voice.md).
-4. **Front-panel operating controls.** Move M17 call setup to the keypad, distinguish it from analog FM, and verify that scan and dual-watch controls reflect what the installed firmware can actually receive. [Current handoff](../notes/next-session.md).
+4. **Front-panel operating controls.** Implemented, host tested, and installed as revision 67eb376f. The booted revision and private factory calibration readback were verified. The operator can set callsign, destination and CAN from the keypad. M17 is a dedicated single-watch VFO mode. On-radio acceptance and regression checks for FM, DMR and NXDN are pending. [Candidate and test checklist](../notes/dm1701-m17-menus.md).
 
 The operator prefers short indoor, low-power on-air trials with separate stub antennas. Use a working configuration to attempt each milestone end to end. Keep the capture when a run fails and investigate the first stage that failed. Use a conducted fixture for calibrated input-level or sensitivity measurements. The detailed bring-up sections below remain references for those investigations.
 
