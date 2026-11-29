@@ -17,6 +17,8 @@ Read `docs/DEVELOPMENT_PLAN.md` before making changes. Work in small, reviewable
 
 The DM-1701 is in live-air development. Start each session from [the current handoff](notes/next-session.md). Use native Linux and direct USB for the next session. Work toward one observable end-to-end result at a time. The operator prefers short indoor, low-power radiated tests with separate stub antennas for functional measurements. Reuse the qualified setup and existing evidence. When a test fails, save the capture and diagnose the first missing signal, sync or payload. Keep commits small enough to review even when the milestone spans both devices.
 
+The operator knows how to put the DM-1701 in factory DFU mode. A short "put the DM-1701 in DFU mode" prompt is enough unless they ask for steps. Still verify loader identity and layout before writing.
+
 ## Acceptance for every change
 
 - Use plain language for bench updates. Explain what happened, what it means for the radio, and what to do next. Define unfamiliar terms when needed.
