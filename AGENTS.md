@@ -17,6 +17,8 @@ Read `docs/DEVELOPMENT_PLAN.md` before making changes. Work in small, reviewable
 
 The DM-1701 is in live-air development. Start each session from [the current handoff](notes/next-session.md). Use native Linux and direct USB for the next session. Work toward one observable end-to-end result at a time. The operator prefers short indoor, low-power radiated tests with separate stub antennas for functional measurements. Reuse the qualified setup and existing evidence. When a test fails, save the capture and diagnose the first missing signal, sync or payload. Keep commits small enough to review even when the milestone spans both devices.
 
+The operator wants autonomous work through a working standalone M17 firmware. Carry each result into the next diagnosis, fix, build and bench check. A failed trial, a handoff update or a passing host test is an intermediate result. After bidirectional data works, continue into Codec2 voice, controls and bidirectional on-radio verification. Use the operator’s current authorizations for in-scope tests. Ask for help only for a concrete action that needs the operator, such as moving hardware, placing the handset in DFU, keying a reference HT, listening to audio, or changing a boundary they specifically set. Give brief progress updates and keep doing independent work while waiting for a physical action.
+
 The operator knows how to put the DM-1701 in factory DFU mode. A short "put the DM-1701 in DFU mode" prompt is enough unless they ask for steps. Still verify loader identity and layout before writing.
 
 ## Acceptance for every change
