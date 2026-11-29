@@ -1,6 +1,6 @@
 # Native Linux bench handoff
 
-**The installed DM-1701 firmware is `67eb376f`.** It booted after an application-only update, and two readbacks matched the saved factory calibration. On-radio menu acceptance and RF testing of this image are next. [Candidate image and checklist](dm1701-m17-menus.md) · [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
+**The installed DM-1701 firmware is `a9d2fc38`.** The booted revision and two matching factory calibration readbacks were verified. M17 uses the selected TX power and normal TX timeout and now exposes receive monitor and VOX for test. Functional keypad and RF checks are pending. [Current build and bench record](dm1701-m17-operating.md) · [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
 
 ## Last RF-verified fallback — 1d27b1a3
 
@@ -8,11 +8,11 @@
 
 The matching private image is `rfoundry_dm1701_m17_voice_codec.bin` in the directory named in `current-voice-stage` under `$(cat "$KIT/radio/m17-trace-current")`. Its SHA-256 is `b33fc5cdc82a74ac9c8cae6b83a17490294bf0312fd9925359ed1e1c9001b477`. A fresh worktree reproduced it byte for byte. The same directory contains the loader preview, write log, calibration readback, voice counters and SDR recordings. The prior data RX and TX builds and the original stock recovery kit remain available privately. [Data receiver record](dm1701-m17-rx.md) · [Original transmitter record](dm1701-m17-first-rf.md).
 
-## Next session — test the DM-1701 menu candidate
+## Next session — exercise the current M17 controls
 
-The menu image was built twice with matching checksums and installed on the lab handset. Start with the [candidate record and checklist](dm1701-m17-menus.md) and the [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
+The operating-controls image was reproduced byte for byte and installed. Use [the README TODO list](../README.md#todo--m17-firmware-and-bench-verification) to pick checks, and the [Wiki](https://github.com/parsimo2010/HT-DigiModes/wiki) for exact keypad paths. Start by checking every power preset, a configured TX timeout, and timeout Off. Then verify monitor, VOX, directed calls and CAN. Scan and dual watch with M17 are still implementation work, not just unverified firmware options.
 
-The hardware-verified fallback above used an FM simplex VFO as the M17 entry point and took its station callsign at build time. The candidate has a separate M17 VFO mode, accepts a callsign from the keypad, and leaves FM, DMR and NXDN selectable. M17 now stops or refuses scan and dual watch. The first lab pass on the candidate should confirm keypad persistence and lockout behavior, then repeat the earlier RF tests and smoke-test the other modes.
+Revision 67eb376f is a first-menu fallback with a fixed M17 power and the legacy voice-duration cap. The earlier 1d27b1a3 image is the last software verified with two-way live RF. The private build records distinguish the three.
 
 ## Historical setup and known reference replay
 

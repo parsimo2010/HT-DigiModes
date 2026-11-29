@@ -27,6 +27,7 @@ The LibreSDR is the **reference RF source, receiver and measurement instrument**
 2. **Handheld receive.** The DM-1701 verified all 96 expected data bytes on live RF from the LibreSDR.
 3. **Standalone voice.** The installed DM-1701 encoded its microphone on PTT and decoded M17 to its speaker. The operator confirmed intelligible speech in each direction. [Measurements](../notes/dm1701-m17-voice.md).
 4. **Front-panel operating controls.** Implemented, host tested, and installed as revision 67eb376f. The booted revision and private factory calibration readback were verified. The operator can set callsign, destination and CAN from the keypad. M17 is a dedicated single-watch VFO mode. On-radio acceptance and regression checks for FM, DMR and NXDN are pending. [Candidate and test checklist](../notes/dm1701-m17-menus.md).
+5. **Standard operating controls in M17.** Revision a9d2fc38 follows the selected power and normal TX timeout and exposes VOX and receive monitor. The [README TODO](../README.md#todo--m17-firmware-and-bench-verification) tracks missing features and physical verification separately. [Current build](../notes/dm1701-m17-operating.md).
 
 The operator prefers short indoor, low-power on-air trials with separate stub antennas. Use a working configuration to attempt each milestone end to end. Keep the capture when a run fails and investigate the first stage that failed. Use a conducted fixture for calibrated input-level or sensitivity measurements. The detailed bring-up sections below remain references for those investigations.
 

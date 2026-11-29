@@ -1,17 +1,19 @@
 # DM-1701 M17 menu build | installed, ready for testing
 
-**Firmware revision 67eb376f is installed on the lab DM-1701.** The radio rebooted into the expected version, and its factory calibration matched the private backup. Keypad acceptance and RF checks are **NOT RUN ON HARDWARE** for this build. Revision 1d27b1a3 is the last image verified for standalone M17 voice and the six-frame bench data stream in both directions. [Previous bench results and fallback](dm1701-m17-voice.md).
+**This is the historical install record for firmware 67eb376f.** See the [current operating-controls build](dm1701-m17-operating.md) for selectable M17 power and normal TX timeout. The radio rebooted into the expected version, and its factory calibration matched the private backup. Keypad acceptance and RF checks are **NOT RUN ON HARDWARE** for this build. Revision 1d27b1a3 is the last image verified for standalone M17 voice and the six-frame bench data stream in both directions. [Previous bench results and fallback](dm1701-m17-voice.md).
 
 The [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki) covers the exact paths and explains every M17 setup item for a first-time operator. Its [tracked source](../docs/wiki/Home.md) includes screens rendered with the same UI code and the DM-1701 display geometry.
 
 ## Build the test image
 
-Initialize the pinned RadioFoundry checkout and its submodules as in the [toolchain record](dm1701-build.md). Use the supported private stock image from the recovery kit to merge the DMR/NXDN voice codec, and use a new output directory outside the repository. Enter your M17 callsign on the handset, not at build time.
+Initialize the pinned RadioFoundry checkout and its submodules as in the [toolchain record](dm1701-build.md). Use the supported private stock image from the recovery kit to merge the DMR/NXDN voice codec, and use a new output directory outside the repository. Enter your M17 callsign on the handset, not at build time. To reproduce this historical image, use the build script from lab commit c5e5411 rather than the current script.
 
 ```bash
 export RADIOFOUNDRY="$HOME/ht-m17/RadioFoundry"
 export STOCK_CSV="$HOME/ht-m17-private/radio/radioddity-v0203-csv.bin"
-scripts/build_dm1701_m17.sh "$HOME/ht-m17-private/radio/dm1701-m17-menu-rc2"
+git worktree add --detach "$HOME/ht-m17/lab-m17-menu-history" c5e5411
+"$HOME/ht-m17/lab-m17-menu-history/scripts/build_dm1701_m17.sh" \
+  "$HOME/ht-m17-private/radio/dm1701-m17-menu-rc2"
 ```
 
 | Output | Bytes | SHA-256 |
@@ -43,7 +45,7 @@ The full RadioFoundry `make -j6 -C tests/host` suite passed with tshark reading 
 
 ## Next bench pass
 
-1. Keep the verified 1d27b1a3 fallback and private calibration backup. The lab unit is already running the menu image. Check the firmware revision under **Settings → My radio → About** before testing.
+1. Keep the verified 1d27b1a3 fallback and private calibration backup. If testing this historical image, select it deliberately. Check the firmware revision under **Settings → My radio → About** before testing.
 2. Enter M17 without a callsign. Receive a broadcast and check that PTT reports **No M17 callsign** without keying. Set your own callsign and a nonzero CAN. Restart and check the callsign, destination, CAN, receive-check setting, and VFO mode.
 3. Check broadcast voice and the known six-frame diagnostic in both directions using the existing LibreSDR setup. Test a directed call to your callsign and one to a different callsign. Check receive with matching and nonmatching CAN, and with **CAN RX check** off. The existing SDR generator (`scripts/m17_tx.py`) now accepts `--destination` and `--can`; include `--voice-bits` when checking speaker playback. A known M17 peer works too.
 4. Start dual watch on two eligible non-M17 selections, switch the selected VFO to M17, and check that the display becomes a single VFO. Confirm that tile 7, long SK2 and Tools Scan cannot restart it. Switch out of M17 and confirm normal scan and dual watch work again. Repeat after restarting in M17.

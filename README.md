@@ -4,7 +4,30 @@ A research lab to develop standalone M17 on a Baofeng DM-1701 and host-assisted 
 
 **Standalone M17 voice and data passed on the earlier DM-1701 bench image.** On 425.525 MHz, the unplugged handheld played an entire spoken phrase, including three digits the operator identified blind. In the reverse direction the LibreSDR received all 114 voice frames and recovered the operator’s words and digits. That image also passed the six-frame data test in both directions. Normal PTT uses the radio’s microphone. [Operating instructions and firmware build](notes/dm1701-m17-voice.md) · [Current handoff](notes/next-session.md).
 
-**DM-1701 menu firmware is ready for bench testing.** It has an explicit M17 VFO mode and keypad setup for callsign, destination and CAN. The new image is installed on the lab radio and its factory calibration is unchanged. Functional radio tests are still pending. [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki) · [Test image, checksum and bench checklist](notes/dm1701-m17-menus.md).
+**DM-1701 M17 firmware a9d2fc38 is installed on the lab handset and ready for manual testing.** The handset can set its own callsign, destination and CAN. M17 voice uses the selected transmit power and the normal TX timeout, including Off. [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki) · [Current build, installation and bench record](notes/dm1701-m17-operating.md).
+
+## TODO — M17 firmware and bench verification
+
+An unchecked bench test is not a reason to hide a working control. The implementation list below is separate from features the firmware already exposes for testing.
+
+### Features still to implement
+
+- [ ] **Scan and dual watch with an M17 VFO.** Make the M17 decoder survive receiver hops, detect M17 activity, and make PTT follow the selected VFO. The DM-1701 can time-share its receiver, but it cannot listen on two frequencies simultaneously. The current M17 tap takes the receiver exclusively, so working M17 scan and dual watch are not implemented.
+- [ ] **Late entry and caller display.** Rebuild the link header from the six fragments repeated during a stream, so a radio that tunes in after the opening burst can join. Show the received source callsign, destination and CAN, and consider a reply-to-caller shortcut.
+- [ ] **Stored M17 channels and contacts.** Save a name, RX/TX frequencies, transmit power, destination and CAN per M17 memory. Add a clear front-panel and codeplug workflow that preserves existing FM, DMR and NXDN memories.
+- [ ] **Interoperability beyond plain Codec2 3200 voice.** Evaluate 1600 voice plus data, M17 packet mode, text messaging and standard metadata. The six-frame diagnostic is not a general messaging feature.
+- [ ] **Accessory PTT.** Separate a real accessory press from the programming plug grounding the same input during insertion. Verify an accessory path that does not key the radio when USB is connected.
+- [ ] **M17 low-power receive.** Investigate an idle/sleep strategy that saves battery without missing short M17 preambles or adding excessive audio delay.
+
+### Features ready for bench or usability checks
+
+- [ ] **Power and timeout.** Step through every preset with Quick **1 Power** and **SK3**. Verify that the preset persists, measure output and modulation at each level, test a configured TX timeout, and confirm that **Off** leaves voice controlled by PTT release.
+- [ ] **M17 voice and addressing.** Test broadcasts, calls to your callsign, calls to another callsign, matching and mismatched CAN, and **SK1** monitor overriding the receive filters. Confirm **No M17 callsign** leaves TX off until setup.
+- [ ] **VOX and controls during receive.** Check attack, quiet tail and manual PTT takeover. Play an incoming call while changing power or volume and confirm the audio keeps playing. Check tone prompts and volume behavior on the physical radio.
+- [ ] **Simplex, split and repeater operation.** Verify RX/TX frequencies and CAN against a real M17 repeater or another implementation, and compare uplink and downlink audio.
+- [ ] **RF and sustained operation.** Measure deviation, occupied bandwidth, receive sensitivity, frequency error, thermal behavior at each power preset and recovery after faded or dropped frames.
+- [ ] **Panel usability and regression.** Walk through setup and restart on the real keypad. Verify labels, accessibility text, edits and mode changes, then smoke-test ordinary FM, DMR and NXDN.
+- [ ] **Build and recovery.** Keep reproducible checksums, document the flash and rollback path, and validate calibration after flashing new candidates.
 
 ## Host-only quick start
 
