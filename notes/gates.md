@@ -36,3 +36,9 @@ The private candidate’s SHA-256 matched the build record. The pinned writer co
 ## Completed DM-1701 radiated test
 
 The operator deferred the instrumented stock baseline. The handheld booted the M17 test firmware, the factory calibration was saved privately, and the SDR independently decoded six correct data frames over RF. The prior open-air proposal and host-only notes above are historical. [Install, measurements and capture replay](dm1701-m17-first-rf.md).
+
+## DM-1701 receive candidate, 2026-11-29
+
+The operator authorized the exact receive image and one reverse-link test, and confirmed the earlier radiated setup. The AnyRoad loader and application range matched the preview. Application and codec write completed. The candidate booted, and two reads of all 768 factory security-register bytes matched the private backup. The receive-window attempt failed before RF: the watchdog reset the handheld during software sync search, before USB reported increasing samples. Neither device transmitted. [Receive candidate and bench evidence](dm1701-m17-rx.md).
+
+The operator then authorized revised image `84bdcdfc` and the bench test. The write completed and both readbacks again matched the factory backup. With no reboot, the handheld collected 119,552 samples in its full 15-second window, but the decoder reported 934 gaps. The RF preflight was not met, so neither device transmitted. The handheld remains on `84bdcdfc`.

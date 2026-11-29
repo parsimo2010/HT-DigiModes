@@ -2,9 +2,9 @@
 
 A research lab to develop standalone M17 on a Baofeng DM-1701 and host-assisted RADE BBFM on a verified compatible handheld, using a LibreSDR reference station. The second radio is confirmed as a DM-1801 Pro, but its board revision and cable still need verification.
 
-**Live-air testing is underway.** On 425.525 MHz the DM-1701 sent six M17 data frames to the LibreSDR. GNU Radio decoded all 96 expected bytes. The handheld runs the personalized RadioFoundry PTT build. Radioddity V02.03 CSV is its tested stock fallback. [Bench report and measurements](notes/dm1701-m17-first-rf.md).
+**Handheld transmit proved on air.** On 425.525 MHz the DM-1701 sent six M17 data frames to the LibreSDR. GNU Radio decoded all 96 expected bytes. The personalized RadioFoundry PTT build and tested Radioddity V02.03 CSV stock fallback are backed up privately. [Bench report and measurements](notes/dm1701-m17-first-rf.md).
 
-**Native Linux bench ready.** The saved recording replays successfully, and the LibreSDR passed a USB 3 receive benchmark with the included FPGA image. The receive-only DM-1701 candidate and the single-burst SDR script passed offline tests. Handheld RX is not yet verified on hardware. [Bench setup](notes/native-linux-bench.md) · [Next-session handoff](notes/next-session.md) · [Development plan](docs/DEVELOPMENT_PLAN.md) · [Lab instructions](AGENTS.md).
+**Handheld receive in bring-up.** The installed receive-only build stays up and collects samples at the expected rate, but reports recurring timing gaps. The bench withheld the LibreSDR burst. [Receive evidence](notes/dm1701-m17-rx.md) · [Next-session handoff](notes/next-session.md) · [Development plan](docs/DEVELOPMENT_PLAN.md) · [Lab instructions](AGENTS.md).
 
 ## Host-only quick start
 

@@ -1,8 +1,8 @@
 # Next session on native Linux
 
-**Start with the installed radio.** The DM-1701 runs the station-specific RadioFoundry build based on `4c6a56e5`. On 425.525 MHz the LibreSDR decoded its link setup, all six numbered M17 data frames and the end flag. All 96 bytes matched. Factory calibration was saved before tuning and verified after the station update. Stock Radioddity V02.03 CSV is the tested recovery image. [First RF capture, measurements and checksums](dm1701-m17-first-rf.md).
+**Start with the installed radio.** The DM-1701 runs receive-only RadioFoundry `84bdcdfc`. The first receive build reset under load. This one kept up with the 8 kHz discriminator tap through a full 15-second window and the factory calibration still matched the backup. It reported two timing gaps per 256-sample modem half, so the SDR did not transmit. Fix the timestamp returned for each batch and repeat the no-RF continuity check. [Receive evidence and revised firmware](dm1701-m17-rx.md).
 
-The next bench target is **LibreSDR transmits a known burst → DM-1701 decodes it**. Use the [verified native Linux setup](native-linux-bench.md) and the [prepared receive image and test procedure](dm1701-m17-rx.md). The receive-only M17 data candidate has been built and checked offline. The handheld still runs the prior transmit firmware until the operator authorizes flashing. Neither reverse-link reception nor Codec2 voice has been demonstrated on the handheld.
+The next RF target remains **LibreSDR transmits a known burst → DM-1701 decodes it**. Use the [verified native Linux setup](native-linux-bench.md) and the [receive test procedure](dm1701-m17-rx.md). The backed-up TX build `4c6a56e5` previously sent all six frames correctly to the LibreSDR. It is a tested TX fallback, alongside the Radioddity V02.03 CSV stock recovery image. Neither reverse-link reception nor Codec2 voice has been demonstrated on the handheld. [First RF capture, measurements and checksums](dm1701-m17-first-rf.md).
 
 ## Historical setup and known reference replay
 
@@ -36,7 +36,7 @@ python3 scripts/m17_rx.py --iq "$KIT/rf/m17-rf-burst.cf32" --rate 960000 --secon
   --carrier-offset-hz=-750 --check-ramp --expect-frames 6
 ```
 
-Expect six payloads and SHA-256 `6c6b011011c3e8b3086372c9e52bdc83294796bf7b9150ab099e9314052c106f`. For a live repeat, use the qualified B210 image from the kit, USB 3, channel A RX2, 960 ksample/s and 0 dB receive gain. The −750 Hz correction worked for this radio/SDR pair. A new capture can establish the current offset. [SDR qualification](../hardware/libresdr/qualification.md).
+Expect six payloads and SHA-256 `6c6b011011c3e8b3086372c9e52bdc83294796bf7b9150ab099e9314052c106f`. For a live repeat after separately restoring the TX fallback, use the qualified B210 image from the kit, USB 3, channel A RX2, 960 ksample/s and 0 dB receive gain. The −750 Hz correction worked for the earlier capture. A new capture can establish the current offset. [SDR qualification](../hardware/libresdr/qualification.md).
 
 The kit includes the receive-only helper used for the successful run. In one terminal, choose a fresh capture name and run:
 

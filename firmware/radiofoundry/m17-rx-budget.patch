@@ -1,0 +1,580 @@
+From 84bdcdfcf4b5ee42270d23cdf7d15ccd6732e12e Mon Sep 17 00:00:00 2001
+From: HT DigiModes Lab <lab@localhost>
+Date: Sun, 29 Nov 2026 20:28:35 +0000
+Subject: [PATCH] Reduce M17 receive sync cost and bound radio-task work
+
+---
+ core/air/air_softmodem.c   | 92 ++++++++++++++++++++++++++++++--------
+ core/m17/m17_pcm.c         | 42 +++++++----------
+ core/m17/m17_pcm.h         |  7 +--
+ core/m17/m17_rx.h          |  1 +
+ core/m17/m17_view.c        |  2 +
+ core/radio/radio_sm.c      | 43 +++++++++++++-----
+ core/radio/radio_sm.h      |  1 +
+ core/radio/radio_task.c    |  6 +++
+ docs/spec/air-interface.md |  5 ++-
+ tests/host/m17RxTest.c     | 21 +++++++--
+ tests/host/radioCoreTest.c | 22 +++++++--
+ 11 files changed, 173 insertions(+), 69 deletions(-)
+
+diff --git a/core/air/air_softmodem.c b/core/air/air_softmodem.c
+index 5f2bce15..e7aeb8ba 100644
+--- a/core/air/air_softmodem.c
++++ b/core/air/air_softmodem.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 HT DigiModes Lab
+ // The soft modem's receiver (air_softmodem.h, docs/spec/air-interface.md 6).
+ //
+ // Input samples -> minus the tap's offset -> polyphase interpolator to five samples per symbol -> integrate and
+@@ -330,11 +331,67 @@ static void commit(air_softmodem_t *m, uint8_t back, uint16_t q_next)
+ 	m->hold = SPS;
+ }
+ 
++typedef struct {
++	uint16_t det[AIR_SYNCS_MAX];
++	int8_t sum[AIR_SYNCS_MAX];
++	uint8_t longest;
++} sync_fit_t;
++
++// Do the pattern-only work once for each input block, not for every fit. Keep it on the
++// stack: some providers place the receive state in a fixed-size modem buffer.
++static void prepare_fit(const air_softmodem_t *m, sync_fit_t *fit)
++{
++	fit->longest = 0;
++	for (unsigned i = 0, valid = m->valid; valid; i++, valid >>= 1) {
++		if (!(valid & 1))
++			continue;
++		const air_sync_t *s = &m->p->sync[i];
++		int sum = 0, squares = 0;
++		for (unsigned k = 0; k < s->nsyms; k++) {
++			int e = air_sym_level(air_sym_get(s->syms, (uint16_t)k));
++			sum += e;
++			squares += e * e;
++		}
++		fit->sum[i] = (int8_t)sum; // at most 24 * 3
++		fit->det[i] = (uint16_t)(s->nsyms * squares - sum * sum);
++		if (s->nsyms > fit->longest)
++			fit->longest = s->nsyms;
++	}
++}
++
++// Dot product with the packed symbol pattern in air order. On the DSP core each nibble gives two
++// signed halfword coefficients for one multiply-accumulate instead of two per-symbol calls.
++static int32_t sync_dot(const int16_t *x, const air_sync_t *s)
++{
++	int32_t dot = 0;
++	unsigned k = 0;
++#if FXP_ARM_DSP
++#define PAIR(a, b) ((uint32_t)(uint16_t)(a) | (uint32_t)(uint16_t)(b) << 16)
++	static const uint32_t pair[16] = {
++		PAIR(1, 1), PAIR(1, 3), PAIR(1, -1), PAIR(1, -3),
++		PAIR(3, 1), PAIR(3, 3), PAIR(3, -1), PAIR(3, -3),
++		PAIR(-1, 1), PAIR(-1, 3), PAIR(-1, -1), PAIR(-1, -3),
++		PAIR(-3, 1), PAIR(-3, 3), PAIR(-3, -1), PAIR(-3, -3),
++	};
++#undef PAIR
++	const fxp_u32a *packed = (const void *)x;
++	for (; k + 4 <= s->nsyms; k += 4) {
++		unsigned b = s->syms[k / 4];
++		dot = __smlad((int16x2_t)packed[k / 2], (int16x2_t)pair[b >> 4], dot);
++		dot = __smlad((int16x2_t)packed[k / 2 + 1], (int16x2_t)pair[b & 15], dot);
++	}
++#endif
++	for (; k < s->nsyms; k++)
++		dot += x[k] * air_sym_level(air_sym_get(s->syms, (uint16_t)k));
++	return dot;
++}
++
+ // Fit the symbol-spaced samples that end `back` samples before the line's newest to every pattern; returns the
+ // least error (past Q_MAX too: the sides of a peak place its bottom), Q_NONE when no pattern's slope is there
+-static uint16_t search(const air_softmodem_t *m, unsigned back, uint8_t *which, int16_t *lvl, int16_t *off)
++static uint16_t search(const air_softmodem_t *m, const sync_fit_t *fit, unsigned back,
++		       uint8_t *which, int16_t *lvl, int16_t *off)
+ {
+-	int8_t x[AIR_SYNC_SYMS_MAX];
++	int16_t x[AIR_SYNC_SYMS_MAX];
+ 	const air_profile_t *p = m->p;
+ 	int32_t lvl_min = m->gain_known ? LVL_MIN_KNOWN : LVL_MIN_TRACKED;
+ 	int32_t sx = 0, sxx = 0;
+@@ -342,10 +399,10 @@ static uint16_t search(const air_softmodem_t *m, unsigned back, uint8_t *which,
+ 	unsigned summed = 0, squared = 0, valid = m->valid;
+ 	int at = (int)m->line_at - 1 - (int)back;
+ 
+-	// x[k]: the sample k symbols back
++	// Keep samples in air order, with the newest common to every pattern.
+ 	if (at < 0)
+ 		at += LINE;
+-	for (unsigned k = 0; k < AIR_SYNC_SYMS_MAX; k++) {
++	for (unsigned k = fit->longest; k-- > 0;) {
+ 		x[k] = m->line[at];
+ 		at -= SPS;
+ 		if (at < 0)
+@@ -353,25 +410,20 @@ static uint16_t search(const air_softmodem_t *m, unsigned back, uint8_t *which,
+ 	}
+ 	for (unsigned i = 0; valid >> i; i++) {
+ 		const air_sync_t *s = &p->sync[i];
+-		int32_t n = s->nsyms, sxe = 0, s1 = 0, s2 = 0, det, num, a, b, r, a2;
++		int32_t n = s->nsyms, sxe, num, a, b, r, a2;
+ 		uint32_t q;
+ 
+ 		if (!(valid >> i & 1))
+ 			continue;
++		const int16_t *samples = &x[fit->longest - n];
++		int32_t s1 = fit->sum[i], det = fit->det[i];
+ 		if (summed != s->nsyms) {
+ 			sx = 0;
+ 			for (int k = 0; k < n; k++)
+-				sx += x[k];
++				sx += samples[k];
+ 			summed = s->nsyms;
+ 		}
+-		for (int k = 0; k < n; k++) {
+-			int e = air_sym_level(air_sym_get(s->syms, (uint16_t)k));
+-
+-			sxe += x[n - 1 - k] * e;
+-			s1 += e;
+-			s2 += e * e;
+-		}
+-		det = n * s2 - s1 * s1;
++		sxe = sync_dot(samples, s);
+ 		num = n * sxe - s1 * sx;
+ 		// Most samples stop here: no slope of the pattern's sign and size
+ 		if (num * 256 < lvl_min * det)
+@@ -383,7 +435,7 @@ static uint16_t search(const air_softmodem_t *m, unsigned back, uint8_t *which,
+ 		if (squared != s->nsyms) {
+ 			sxx = 0;
+ 			for (int k = 0; k < n; k++)
+-				sxx += x[k] * x[k];
++				sxx += samples[k] * samples[k];
+ 			squared = s->nsyms;
+ 		}
+ 		r = sxx - (a * sxe + b * sx) / 256;		// what the line leaves: the sum of squared errors
+@@ -416,7 +468,7 @@ static bool gate(const air_softmodem_t *m, unsigned steps)
+ }
+ 
+ // One filtered sample v (summed input counts, before the gain) into the line; t_us as emit's
+-static void filtered(air_softmodem_t *m, int32_t v, uint32_t t_us)
++static void filtered(air_softmodem_t *m, const sync_fit_t *fit, int32_t v, uint32_t t_us)
+ {
+ 	int32_t y = fxp_clamp(fxp_scale16(v, m->gain), -127, 127);
+ 	unsigned at = m->line_at, ph = m->phase;
+@@ -437,12 +489,12 @@ static void filtered(air_softmodem_t *m, int32_t v, uint32_t t_us)
+ 	// The fit, where it can matter: on a peak being climbed, and where the gate lets a pattern through. A peak's
+ 	// near side is the sample before, fitted now if it was not then
+ 	if (!m->hold && (m->cand_q != Q_NONE || gate(m, steps))) {
+-		q = search(m, 0, &which, &lvl, &off);
++		q = search(m, fit, 0, &which, &lvl, &off);
+ 		if (!m->fitted && q <= Q_MAX) {
+ 			uint8_t w;
+ 			int16_t l, o;
+ 
+-			m->last_q = search(m, 1, &w, &l, &o);
++			m->last_q = search(m, fit, 1, &w, &l, &o);
+ 		}
+ 		m->fitted = true;
+ 	} else {
+@@ -489,6 +541,8 @@ void air_softmodem_rx(air_softmodem_t *m, const int16_t *samples, uint16_t n, ui
+ 	unsigned box = m->box, den = m->den;
+ 	// What a filtered sample's step adds to the interpolator phase: whole phases, and the rest in 1/den
+ 	unsigned ph_step = (unsigned)m->step * PHASES / den, ph_rstep = (unsigned)m->step * PHASES % den;
++	sync_fit_t fit;
++	prepare_fit(m, &fit);
+ 
+ 	if (m->running) {
+ 		int32_t d = (int32_t)(t_us - m->t_next_us);
+@@ -537,7 +591,7 @@ void air_softmodem_rx(air_softmodem_t *m, const int16_t *samples, uint16_t n, ui
+ 			m->acc += y - m->sum[sa];
+ 			m->sum[sa] = (int16_t)y;
+ 			m->sum_at = (uint8_t)(sa + 1 == box ? 0 : sa + 1);
+-			filtered(m, m->acc, t_us - delay_us);
++			filtered(m, &fit, m->acc, t_us - delay_us);
+ 			m->pos = (uint16_t)(m->pos + m->step);
+ 			m->ph = (uint8_t)(m->ph + ph_step);
+ 			if (r >= den) {
+diff --git a/core/m17/m17_pcm.c b/core/m17/m17_pcm.c
+index f216d2c1..99981051 100644
+--- a/core/m17/m17_pcm.c
++++ b/core/m17/m17_pcm.c
+@@ -1,18 +1,22 @@
+ // SPDX-License-Identifier: MIT
+-// Decode both the flat tap and a bounded inverse high-pass hypothesis until the tap is measured.
++// Decode one path at a time. A bounded inverse high-pass can compensate for a tap's low-end rolloff.
+ #include <limits.h>
+ #include <string.h>
+ #include "m17_pcm.h"
+ 
+-bool m17_pcm_start(m17_pcm_t *p, uint32_t rate, uint16_t counts_per_khz)
++// Keep the receive driver boundary callable in the exact-image ARM regression even under LTO.
++__attribute__((noipa))
++bool m17_pcm_start(m17_pcm_t *p, uint32_t rate, uint16_t counts_per_khz, bool equalized)
+ {
+ 	memset(p, 0, sizeof(*p));
+ 	if (rate != M17_PCM_RATE)
+ 		return false;
+-	return air_softmodem_rx_open(&p->modem[0], &m17_rx_profile, rate, counts_per_khz, m17_rx_chunk, &p->frame[0]) &&
+-	       air_softmodem_rx_open(&p->modem[1], &m17_rx_profile, rate, 0, m17_rx_chunk, &p->frame[1]);
++	p->equalized = equalized;
++	return air_softmodem_rx_open(&p->modem, &m17_rx_profile, rate, equalized ? 0 : counts_per_khz,
++				    m17_rx_chunk, &p->frame);
+ }
+ 
++__attribute__((noipa))
+ void m17_pcm_feed(m17_pcm_t *p, int16_t *samples, uint16_t n, uint32_t first_us)
+ {
+ 	if (!n || n > M17_PCM_HALF)
+@@ -24,12 +28,13 @@ void m17_pcm_feed(m17_pcm_t *p, int16_t *samples, uint16_t n, uint32_t first_us)
+ 	}
+ 	p->next_us = first_us + 125u * n;
+ 	p->samples += n;
+-	air_softmodem_rx(&p->modem[0], samples, n, first_us);
+ 	for (uint16_t i = 0; i < n; i++) {
+ 		int32_t x = samples[i];
+ 		unsigned magnitude = x < 0 ? -x : x;
+ 		if (magnitude > p->peak)
+ 			p->peak = magnitude;
++		if (!p->equalized)
++			continue;
+ 		// y = x + low, low[n] = 0.985 low[n-1] + 0.228 x[n] at 8 kHz.
+ 		// Q8 state, Q10 coefficients. Clamp the integrator against large DC or noise.
+ 		p->low_q8 += (x * 233) / 4 - (15 * p->low_q8) / 1024;
+@@ -37,31 +42,16 @@ void m17_pcm_feed(m17_pcm_t *p, int16_t *samples, uint16_t n, uint32_t first_us)
+ 		if (p->low_q8 < INT16_MIN * 256) p->low_q8 = INT16_MIN * 256;
+ 		samples[i] = (x + p->low_q8 / 256) / 2;
+ 	}
+-	air_softmodem_rx(&p->modem[1], samples, n, first_us);
+-}
+-
+-static unsigned bit_count(uint32_t mask)
+-{
+-	unsigned n = 0;
+-	for (; mask; mask >>= 1)
+-		n += mask & 1;
+-	return n;
+-}
+-
+-static unsigned score(const m17_rx_stats_t *s)
+-{
+-	// Prefer more distinct numbered frames, then bench-payload and link evidence.
+-	return bit_count(s->mask) * 64 + bit_count(s->ramp) * 4 + (s->links != 0) * 2 + (s->ends != 0);
++	air_softmodem_rx(&p->modem, samples, n, first_us);
+ }
+ 
++__attribute__((noipa))
+ void m17_pcm_stats(const m17_pcm_t *p, bool active, m17_rx_stats_t *stats)
+ {
+-	const m17_rx_stats_t *flat = &p->frame[0].stats, *eq = &p->frame[1].stats;
+-	bool equalized = score(eq) > score(flat);
+-	*stats = equalized ? *eq : *flat;
+-	stats->path = equalized;
+-	stats->flat_syncs = flat->syncs;
+-	stats->equalized_syncs = eq->syncs;
++	*stats = p->frame.stats;
++	stats->path = p->equalized;
++	stats->flat_syncs = p->equalized ? 0 : stats->syncs;
++	stats->equalized_syncs = p->equalized ? stats->syncs : 0;
+ 	stats->active = active;
+ 	stats->samples = p->samples;
+ 	stats->peak = p->peak;
+diff --git a/core/m17/m17_pcm.h b/core/m17/m17_pcm.h
+index 41bfb532..d44816c7 100644
+--- a/core/m17/m17_pcm.h
++++ b/core/m17/m17_pcm.h
+@@ -6,13 +6,14 @@
+ 
+ enum { M17_PCM_RATE = 8000, M17_PCM_HALF = 256 };
+ typedef struct {
+-	air_softmodem_t modem[2];
+-	m17_rx_t frame[2];
++	air_softmodem_t modem;
++	m17_rx_t frame;
+ 	uint32_t samples, peak, next_us;
+ 	int32_t low_q8;
++	bool equalized;
+ } m17_pcm_t;
+ 
+-bool m17_pcm_start(m17_pcm_t *p, uint32_t rate, uint16_t counts_per_khz);
++bool m17_pcm_start(m17_pcm_t *p, uint32_t rate, uint16_t counts_per_khz, bool equalized);
+ // Consumes and reuses the caller-owned PCM block in place.
+ void m17_pcm_feed(m17_pcm_t *p, int16_t *samples, uint16_t n, uint32_t first_us);
+ void m17_pcm_stats(const m17_pcm_t *p, bool active, m17_rx_stats_t *stats);
+diff --git a/core/m17/m17_rx.h b/core/m17/m17_rx.h
+index 876e76f7..c703c34a 100644
+--- a/core/m17/m17_rx.h
++++ b/core/m17/m17_rx.h
+@@ -8,6 +8,7 @@ typedef struct {
+ 	uint32_t active, samples, peak, gaps, syncs, links, link_rejects, frames, rejects, ends, mask, ramp;
+ 	uint32_t path, flat_syncs, equalized_syncs;
+ 	uint8_t payload[M17_RX_SLOTS][M17_RX_BYTES];
++	uint32_t work_us_max, budget_hits;
+ } m17_rx_stats_t;
+ 
+ typedef struct {
+diff --git a/core/m17/m17_view.c b/core/m17/m17_view.c
+index 759eb711..c2bdec70 100644
+--- a/core/m17/m17_view.c
++++ b/core/m17/m17_view.c
+@@ -48,6 +48,8 @@ void debuglink_view_m17_rx(dl_text_t *t)
+ 	        (unsigned)st.mask, (unsigned)st.ramp);
+ 	dl_text(t, "m17_rx.path=%s\nm17_rx.flat_syncs=%u\nm17_rx.equalized_syncs=%u\n",
+ 	        st.path ? "equalized" : "flat", (unsigned)st.flat_syncs, (unsigned)st.equalized_syncs);
++	dl_text(t, "m17_rx.work_us_max=%u\nm17_rx.budget_hits=%u\n",
++	        (unsigned)st.work_us_max, (unsigned)st.budget_hits);
+ 	static const char hex[] = "0123456789abcdef";
+ 	for (unsigned i = 0; i < M17_RX_SLOTS; i++) {
+ 		if (!(st.mask & (1u << i)))
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 59f22c86..d1e692c3 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -7692,10 +7692,12 @@ static void m17_tick(radio_sm_t *sm, uint32_t now_ms)
+ #if CONFIG_M17_RX_TEST
+ static m17_pcm_t m17_receiver;
+ 
+-static void m17_rx_report(bool active)
++static void m17_rx_report(const radio_sm_t *sm, bool active)
+ {
+ 	m17_rx_stats_t stats;
+ 	m17_pcm_stats(&m17_receiver, active, &stats);
++	stats.work_us_max = sm->m17_rx_work_us_max;
++	stats.budget_hits = sm->m17_rx_budget_hits;
+ 	m17_rx_publish(&stats);
+ }
+ 
+@@ -7703,13 +7705,13 @@ static void m17_rx_close(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	board.baseband->rx_stop();
+ 	sm->m17_rx_open = false;
+-	m17_rx_report(false);
++	m17_rx_report(sm, false);
+ 	bench_leave(sm, now_ms);
+ }
+ 
+ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+-	enum { WINDOW_MS = 15000, MAX_HALVES_PER_TICK = 3 };
++	enum { WINDOW_MS = 15000, SLICE_SAMPLES = 64, SLICES_PER_TICK = 2, TARGET_WORK_US = 6500 };
+ 	const hal_baseband_t *bb = board.baseband;
+ 	unsigned keys = m17_keys();
+ 	if (keys == 0)
+@@ -7721,32 +7723,49 @@ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	}
+ 	if (!sm->m17_rx_open) {
+ 		if (sm->m17_rx_wait_release || keys != M17_ARM || !m17_vfo(sm) || sm->air_bench || bb == NULL ||
+-		    !bb->rx_time_us || !bb->rx_stop || !air_softmodem_rx_fit(&m17_rx_profile, bb))
++		    !bb->now_us || !bb->rx_time_us || !bb->rx_stop || !air_softmodem_rx_fit(&m17_rx_profile, bb))
+ 			return;
+ 		sm->m17_rx_wait_release = true;
+ 		activity(sm, now_ms);
+ 		bench_enter(sm, now_ms);
+ 		if (!sm->air_bench)
+ 			return;
+-		if (!m17_pcm_start(&m17_receiver, bb->rx_rate_hz, bb->rx_counts_per_khz) || !bb->rx_start()) {
+-			m17_rx_report(false);
++		sm->m17_rx_work_us_max = 0;
++		sm->m17_rx_budget_hits = 0;
++		// The board tap removes subaudio. Run only the corrected path for this bench image:
++		// processing both copies at 8 kHz can starve the radio's other tasks.
++		if (!m17_pcm_start(&m17_receiver, bb->rx_rate_hz, bb->rx_counts_per_khz, true) || !bb->rx_start()) {
++			m17_rx_report(sm, false);
+ 			bench_leave(sm, now_ms);
+ 			return;
+ 		}
+ 		sm->m17_rx_open = true;
+ 		sm->m17_rx_start_ms = now_ms;
+-		m17_rx_report(true);
+-	}
+-	int16_t pcm[M17_PCM_HALF];
+-	for (unsigned batch = 0; batch < MAX_HALVES_PER_TICK; batch++) {
+-		uint16_t n = bb->rx_read(pcm, M17_PCM_HALF);
++		m17_rx_report(sm, true);
++	}
++	int16_t pcm[SLICE_SAMPLES];
++	uint32_t start_us = bb->now_us();
++	bool read = false;
++	// Up to 128 samples per 10 ms tick services an 8 kHz tap with headroom. If work ran long,
++	// leave the next slice queued in the tap rather than trying to drain it from this tick.
++	for (unsigned batch = 0; batch < SLICES_PER_TICK; batch++) {
++		uint16_t n = bb->rx_read(pcm, SLICE_SAMPLES);
+ 		if (!n)
+ 			break;
+ 		// Read the time after the copy so the first block uses the newly established sample clock.
+ 		uint32_t t = bb->rx_time_us() - n * (1000000u / bb->rx_rate_hz);
+ 		m17_pcm_feed(&m17_receiver, pcm, n, t);
+-		m17_rx_report(true);
++		read = true;
++		uint32_t work_us = bb->now_us() - start_us;
++		if (work_us > sm->m17_rx_work_us_max)
++			sm->m17_rx_work_us_max = work_us;
++		if (work_us >= TARGET_WORK_US) {
++			sm->m17_rx_budget_hits++;
++			break;
++		}
+ 	}
++	if (read)
++		m17_rx_report(sm, true);
+ }
+ #endif
+ 
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 69681ba1..55376b66 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -359,6 +359,7 @@ typedef struct {
+ 	bool m17_rx_open;
+ 	bool m17_rx_wait_release;
+ 	uint32_t m17_rx_start_ms;
++	uint32_t m17_rx_work_us_max, m17_rx_budget_hits;
+ #endif
+ #if CONFIG_AIR_RAW || CONFIG_M17_PTT_TEST || CONFIG_M17_RX_TEST
+ 	bool air_bench;			// the debug link's air interface bench has the modem (RREQ_AIR_BENCH)
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index 659b0c4b..f4284f14 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -336,6 +336,12 @@ static void radio_task(void *arg)
+ 			}
+ 		}
+ 		publish();
++#if CONFIG_M17_RX_TEST
++		// Even if this receive tick ran past its deadline or a modem wake is pending,
++		// leave a scheduler tick for USB, input and the idle watchdog feed.
++		if (sm.m17_rx_open)
++			vTaskDelay(1);
++#endif
+ 	}
+ }
+ 
+diff --git a/docs/spec/air-interface.md b/docs/spec/air-interface.md
+index 1fe937d1..6456b74e 100644
+--- a/docs/spec/air-interface.md
++++ b/docs/spec/air-interface.md
+@@ -152,7 +152,10 @@ Between syncs the timing, level and offset hold. Two crystal clocks do not move
+ a mode whose syncs recur gets every frame on fresh timing. Chunks say `AIR_CHUNK_FREE_RUN` when no sync was seen
+ within the profile's spacing, and `AIR_CHUNK_GAP` after a hole in the samples (the modem starts over).
+ 
+-Cost: 3.3 KB of code and about 370 bytes of state, which the provider places. No transmit half is written: a
++The receiver precomputes pattern sums and determinants once per input block. A fit gathers only the longest active pattern's
++samples, and a DSP core can correlate the packed pattern two coefficients at a time. This does not change the fit.
++
++Cost: about 370 bytes of state, which the provider places. No transmit half is written: a
+ provider with a tap for receive only sends through its chip.
+ 
+ The work is per filtered sample, 24,000 a second at 4800 symbols, so that path decides the load. Its rules are in
+diff --git a/tests/host/m17RxTest.c b/tests/host/m17RxTest.c
+index dbdb6b25..11c2ff2b 100644
+--- a/tests/host/m17RxTest.c
++++ b/tests/host/m17RxTest.c
+@@ -5,6 +5,7 @@
+ #include "m17/m17_pcm.h"
+ #include "air/air_syms.h"
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ static bool pass(const m17_rx_t *rx)
+@@ -75,7 +76,7 @@ static bool symbols(bool invert)
+ 	return pass(&rx);
+ }
+ 
+-static bool pcm(const char *filename)
++static bool pcm(const char *filename, unsigned slice, bool equalized)
+ {
+ 	FILE *file = fopen(filename, "rb");
+ 	if (!file)
+@@ -83,12 +84,12 @@ static bool pcm(const char *filename)
+ 	int16_t samples[256];
+ 	m17_rx_t rx = {0};
+ 	m17_pcm_t input;
+-	if (!m17_pcm_start(&input, 8000, 0)) {
++	if (!m17_pcm_start(&input, 8000, 0, equalized)) {
+ 		fclose(file);
+ 		return false;
+ 	}
+ 	size_t n;
+-	while ((n = fread(samples, sizeof(samples[0]), sizeof(samples)/sizeof(samples[0]), file)) != 0) {
++	while ((n = fread(samples, sizeof(samples[0]), slice, file)) != 0) {
+ 		m17_pcm_feed(&input, samples, n, input.samples * 125u);
+ 	}
+ 	bool good = !ferror(file);
+@@ -102,6 +103,18 @@ static bool pcm(const char *filename)
+ int main(int argc, char **argv)
+ {
+ 	if (argc == 2)
+-		return pcm(argv[1]) ? 0 : 1;
++		return (pcm(argv[1], M17_PCM_HALF, true) || pcm(argv[1], M17_PCM_HALF, false)) ? 0 : 1;
++	if (argc == 3 || argc == 4) {
++		char *end;
++		unsigned long slice = strtoul(argv[2], &end, 10);
++		if (slice < 1 || slice > M17_PCM_HALF || *end)
++			return 2;
++		if (argc == 4) {
++			if (strcmp(argv[3], "equalized") && strcmp(argv[3], "flat"))
++				return 2;
++			return pcm(argv[1], (unsigned)slice, !strcmp(argv[3], "equalized")) ? 0 : 1;
++		}
++		return (pcm(argv[1], (unsigned)slice, true) || pcm(argv[1], (unsigned)slice, false)) ? 0 : 1;
++	}
+ 	return argc == 1 && symbols(false) && symbols(true) ? 0 : 1;
+ }
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index b9ad6d67..3603514d 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -492,6 +492,7 @@ static bool far_on_air(void) { return false; }
+ #include "m17/m17_rx.h"
+ static bool tap_enabled, tap_ok = true;
+ static unsigned tap_starts, tap_stops, tap_samples;
++static uint32_t tap_clock, tap_read_us;
+ static bool rx_tap_start(void)
+ {
+ 	tap_starts++;
+@@ -501,17 +502,23 @@ static bool rx_tap_start(void)
+ static void rx_tap_stop(void) { tap_enabled = false; tap_stops++; }
+ static uint16_t rx_tap_read(int16_t *buf, uint16_t max)
+ {
+-	if (!tap_enabled || tap_samples || max < 128)
++	if (!tap_enabled || tap_samples == 128)
+ 		return 0;
+-	for (unsigned i = 0; i < 128; i++)
++	uint16_t n = 128 - tap_samples;
++	if (n > max)
++		n = max;
++	for (unsigned i = 0; i < n; i++)
+ 		buf[i] = 17;
+-	tap_samples = 128;
+-	return 128;
++	tap_samples += n;
++	tap_clock += tap_read_us;
++	return n;
+ }
+ static uint32_t rx_tap_time(void) { return tap_samples * 125u; }
++static uint32_t rx_tap_now(void) { return tap_clock; }
+ static const hal_baseband_t fake_baseband = {
+ 	.rx_rate_hz = 8000, .rx_channels = 1, .rx_hi_hz = 3400,
+ 	.rx_start = rx_tap_start, .rx_stop = rx_tap_stop, .rx_read = rx_tap_read, .rx_time_us = rx_tap_time,
++	.now_us = rx_tap_now,
+ };
+ #endif
+ 
+@@ -11913,9 +11920,16 @@ static void test_m17_rx(void)
+ 	req(RREQ_MONITOR, 1);
+ 	rx_keys(0);
+ 	CHECK(!tap_enabled && !tap_starts); // injected monitor is not physical SK1
++	tap_clock = UINT32_MAX - 3000u;
++	tap_read_us = 7100u;
+ 	rx_keys(2);
+ 	CHECK(tap_enabled && sm.air_bench && !hw.keyed && tap_starts == 1);
++	CHECK(m17_rx_snapshot(&status) && status.active && status.samples == 64 && status.peak == 17);
++	CHECK(status.budget_hits == 1 && status.work_us_max == 7100u); // yields even across clock wrap
++	tap_read_us = 1000u;
++	rx_keys(2);
+ 	CHECK(m17_rx_snapshot(&status) && status.active && status.samples == 128 && status.peak == 17);
++	CHECK(status.budget_hits == 1 && status.work_us_max == 7100u); // queued half is processed next tick
+ 	req(RREQ_MONITOR, 1);
+ 	CHECK(tap_enabled);
+ 	rx_keys(0);
+-- 
+2.53.0
+
