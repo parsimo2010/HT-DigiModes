@@ -10,6 +10,8 @@ With basic M17 voice and data verified, the operator’s next priority is to mak
 
 Update the operator guide alongside the menu changes. For each new item, give its exact menu path and on-screen label, explain what it controls, and show how to use it when setting up the radio for an M17 call.
 
+The installed image predates this work. It uses an FM simplex VFO as the M17 entry point and takes its station callsign at build time. A menu label by itself is not evidence that a mode works. Check the actual FM, DMR and NXDN paths, and keep the installed image as the bench fallback during menu development.
+
 ## Historical setup and known reference replay
 
 The current native Linux checkout and kit are already available. For a fresh host, clone the repository and connect both devices directly over USB. Bring the separate **private** archive `HT-DigiModes-Private/native-linux-handoff.zip` from the previous Windows computer. It contains the qualified UHD runtime images, a short raw IQ recording, the personalized vector, expected decoder output, capture helper, installed firmware, stock fallback, codeplug and factory calibration backup. Keep it in operator-controlled storage outside the checkout. The existing Windows and WSL backup copies share one physical computer.
