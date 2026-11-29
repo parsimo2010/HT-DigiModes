@@ -4,6 +4,12 @@
 
 The matching private image is `rfoundry_dm1701_m17_voice_codec.bin` in the directory named in `current-voice-stage` under `$(cat "$KIT/radio/m17-trace-current")`. Its SHA-256 is `b33fc5cdc82a74ac9c8cae6b83a17490294bf0312fd9925359ed1e1c9001b477`. A fresh worktree reproduced it byte for byte. The same directory contains the loader preview, write log, calibration readback, voice counters and SDR recordings. The prior data RX and TX builds and the original stock recovery kit remain available privately. [Data receiver record](dm1701-m17-rx.md) · [Original transmitter record](dm1701-m17-first-rf.md).
 
+## Next session — M17 setup menus and operator guide
+
+With basic M17 voice and data verified, the operator’s next priority is to make the DM-1701 configurable as an M17 radio from its front panel. Add an easy-to-find M17 settings menu. The station callsign is a concrete starting point because the current build sets it when compiling the private image. Existing DMR settings such as **DMR ID** can stay if the firmware still supports the corresponding DMR functionality.
+
+Update the operator guide alongside the menu changes. For each new item, give its exact menu path and on-screen label, explain what it controls, and show how to use it when setting up the radio for an M17 call.
+
 ## Historical setup and known reference replay
 
 The current native Linux checkout and kit are already available. For a fresh host, clone the repository and connect both devices directly over USB. Bring the separate **private** archive `HT-DigiModes-Private/native-linux-handoff.zip` from the previous Windows computer. It contains the qualified UHD runtime images, a short raw IQ recording, the personalized vector, expected decoder output, capture helper, installed firmware, stock fallback, codeplug and factory calibration backup. Keep it in operator-controlled storage outside the checkout. The existing Windows and WSL backup copies share one physical computer.
