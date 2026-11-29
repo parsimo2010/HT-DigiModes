@@ -33,10 +33,20 @@ class BurstTests(unittest.TestCase):
                 m17.stream_bits(lsf[5*i:5*i+5], i, number, bytes(range(16)))))
         self.assertEqual(result[-192:], m17.symbols(m17.bits(b"\x55\x5d" * 24)))
 
+    def test_extended_preamble_preserves_all_frames(self):
+        normal = m17_tx.burst_symbols("AB1CDE", "@ALL")
+        extended = m17_tx.burst_symbols("AB1CDE", "@ALL", 280)
+        self.assertEqual(extended, [3, -3] * 576 + normal)
+        with self.assertRaises(ValueError):
+            m17_tx.burst_symbols("AB1CDE", "@ALL", 3000)
+
     def test_live_path_demands_explicit_settings(self):
         tool = str(ROOT / "scripts/m17_tx.py")
         for args in ([], ["--transmit-once"],
-                     ["--iq-out", "unused.cf32", "--antenna", "TX/RX"]):
+                     ["--iq-out", "unused.cf32", "--antenna", "TX/RX"],
+                     ["--iq-out", "unused.cf32", "--gain-db", "10"],
+                     ["--iq-out", "unused.cf32", "--observe-iq", "monitor.cf32"],
+                     ["--transmit-once", "--gain-db", "20"]):
             process = subprocess.run([sys.executable, tool, *args], capture_output=True)
             self.assertEqual(process.returncode, 2, process.stderr)
 

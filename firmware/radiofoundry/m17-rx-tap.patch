@@ -1,0 +1,73 @@
+From 7202cbfda0ce27c71b3ac8635aaac1eb6bd14956 Mon Sep 17 00:00:00 2001
+From: HT DigiModes Lab <lab@localhost>
+Date: Sun, 29 Nov 2026 13:54:00 -0700
+Subject: [PATCH] Expose only the timestamped USB tap in the M17 receive bench
+ build
+
+---
+ config/features.mk             | 2 +-
+ core/debuglink/debuglink_air.c | 3 +++
+ core/radio/radio_task.c        | 5 +++++
+ docs/spec/debuglink.md         | 2 ++
+ 4 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/config/features.mk b/config/features.mk
+index 4947737a..3517ee6b 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -428,7 +428,7 @@ $(if $(and $(call feature_on,AIR_RAW),$(if $(call feature_on,DEBUGLINK),,x)),$(e
+ $(if $(and $(call feature_on,M17_PTT_TEST),$(if $(and $(call feature_on,AIR),$(call feature_on,VFO_FM),$(call feature_on,DMR)),,x)),$(error M17_PTT_TEST needs the air provider, DMR and FM VFO))
+ $(if $(and $(call feature_on,M17_PTT_TEST),$(call feature_on,AIR_RAW)),$(error M17_PTT_TEST requires AIR_RAW disabled))
+ $(if $(and $(call feature_on,M17_RX_TEST),$(if $(and $(filter dm1701,$(BOARD)),$(call feature_on,M17_FRAME_TEST),$(call feature_on,AIR),$(call feature_on,DMR),$(call feature_on,VFO_FM)),,x)),$(error M17_RX_TEST needs BOARD=dm1701, frame test, air, DMR and FM VFO))
+-$(if $(and $(call feature_on,M17_RX_TEST),$(or $(call feature_on,AIR_RAW),$(call feature_on,M17_PTT_TEST))),$(error M17_RX_TEST is receive-only and conflicts with AIR_RAW and M17_PTT_TEST))
++$(if $(and $(call feature_on,M17_RX_TEST),$(call feature_on,M17_PTT_TEST)),$(error M17_RX_TEST is receive-only and conflicts with M17_PTT_TEST))
+ $(if $(and $(call feature_on,M17_FRAME_TEST),$(if $(call feature_on,DEBUGLINK),,x)),$(error CONFIG_M17_FRAME_TEST=y needs CONFIG_DEBUGLINK=y))
+ ifneq ($(call feature_on,DEBUGLINK),)
+   ifeq ($(call feature_on,HOSTLINK),)
+diff --git a/core/debuglink/debuglink_air.c b/core/debuglink/debuglink_air.c
+index 9d12d51c..5b56078f 100644
+--- a/core/debuglink/debuglink_air.c
++++ b/core/debuglink/debuglink_air.c
+@@ -464,6 +464,9 @@ size_t debuglink_cmd_air(const uint8_t *req, uint16_t len, uint8_t *out, size_t
+ 	if (len < 1) {
+ 		return status(out, DL_ST_BAD_ARG);
+ 	}
++	// A receive-only image exposes the sample tap. Reject provider sessions and all TX operations.
++	if (CONFIG_M17_RX_TEST && req[0] > DL_AIR_OP_TAP_STOP)
++		return status(out, DL_ST_REFUSED);
+ 	const uint8_t *a = req + 1;
+ 	uint16_t n = (uint16_t)(len - 1u);
+ 	switch (req[0]) {
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index f4284f14..e0c2e5f6 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -190,7 +190,12 @@ static void publish(void)
+ 	radio_hs_publish(&sm);
+ #endif
+ #if CONFIG_AIR_RAW
++#if CONFIG_M17_RX_TEST
++	// A host acquisition must go through the radio task to close an active physical-key decoder first.
++	bench_held = sm.air_bench && !sm.m17_rx_open;
++#else
+ 	bench_held = sm.air_bench;
++#endif
+ 	bench_keyed = sm.bench_keyed;
+ 	bench_ack = sm.bench_seq;
+ #endif
+diff --git a/docs/spec/debuglink.md b/docs/spec/debuglink.md
+index c83e8f52..14fcf69c 100644
+--- a/docs/spec/debuglink.md
++++ b/docs/spec/debuglink.md
+@@ -1040,6 +1040,8 @@ The session keeps about 1.3 kB of records, from the RTOS heap while open: 18 chu
+ without. At 4800 symbols/s the records come at about 7 kB/s with soft values and 1.8 kB/s without; a 115200 baud host
+ link carries about 11 kB/s.
+ 
++With the receive-only M17 test enabled, the AIR command accepts only STATUS and TAP_START/READ/STOP. A host tap takes over from the physical receive window and releases the modem on TAP_STOP. Provider sessions and transmit operations return refused (7).
++
+ The tap's gaps counts reads whose first sample was not where the previous read ended by the clock: samples the board
+ dropped because the host read too slowly. 16-bit samples at 8 kHz are 16 kB/s: on a 115200 baud host link use 8 bits.
+ 
+-- 
+2.53.0
+
