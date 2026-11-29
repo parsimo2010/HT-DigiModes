@@ -18,7 +18,7 @@ mkdir -- "$dest"
 mkdir "$dest/codec-objects"
 git -C "$upstream" worktree add --detach "$dest/src" bac4b209cd8ade5de3040ed7df11753b9e0ceacc
 patches=()
-for patch in frame-test ptt-test rx-test rx-budget rx-clock rx-tap rx-matched voice voice-recovery menus; do
+for patch in frame-test ptt-test rx-test rx-budget rx-clock rx-tap rx-matched voice voice-recovery menus operating-controls; do
     patches+=("$lab/firmware/radiofoundry/m17-$patch.patch")
 done
 git -C "$dest/src" -c user.name='HT DigiModes Lab' -c user.email='lab@localhost' am \
@@ -35,7 +35,7 @@ export SOURCE_DATE_EPOCH=$(git -C "$dest/src" show -s --format=%ct HEAD)
 make -C "$dest/src" -j"${JOBS:-4}" BOARD=dm1701 BUILD="$dest/build" \
     CONFIG_M17_FRAME_TEST=y CONFIG_M17_RX_TEST=y CONFIG_M17_VOICE=y CONFIG_AIR_RAW=y \
     CONFIG_USB_NETWORK=n CONFIG_APRS=n CONFIG_HOTSPOT=n CONFIG_DMR_TRUNK=n CONFIG_P25=n CONFIG_NXDN=y \
-    CONFIG_BEEP=n CONFIG_AUDIO_PROBE=n 'OPT=-Os -frandom-seed=dm1701' \
+    CONFIG_BEEP=y CONFIG_AUDIO_PROBE=n 'OPT=-Os -frandom-seed=dm1701' \
     'HOT_SRC=core/dmr/fec/dmrFec.c core/dmr/fec/dmrSoftBptc.c core/m17/m17_pcm.c core/m17/m17_rx.c' \
     M17_CODEC_INC="$dest/mincodec/inc" M17_CODEC_LIB="$dest/codec-objects/libcodec2_3200.a" all stack-check
 if [[ -n ${STOCK_CSV:-} ]]; then

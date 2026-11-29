@@ -1,0 +1,975 @@
+From a9d2fc389acfd21a7e6a66b7acd95ac2a354d4e2 Mon Sep 17 00:00:00 2001
+From: HT DigiModes Lab <lab@localhost>
+Date: Sun, 29 Nov 2026 15:45:05 -0700
+Subject: [PATCH] Use normal M17 operating controls instead of bench limits
+
+---
+ core/m17/m17_config.h         |   1 +
+ core/m17/m17_rx.c             |   2 +-
+ core/m17/m17_rx.h             |   1 +
+ core/radio/radio_sm.c         | 178 +++++++++++++++++++++++-----------
+ core/radio/radio_sm.h         |   2 +-
+ core/ui/lang/es.po            |  15 +--
+ core/ui/lang/fr.po            |  15 +--
+ core/ui/lang/it.po            |  15 +--
+ core/ui/lang/zh.po            |  15 +--
+ core/ui/ui_app.c              |  39 ++++----
+ core/ui/ui_screens.c          |  13 +--
+ core/ui/ui_svc_radio.c        |  13 ++-
+ docs/spec/settings-store.md   |   2 +-
+ tests/host/Makefile           |   4 +-
+ tests/host/m17VoiceLoopTest.c |   3 +
+ tests/host/radioCoreTest.c    |  79 +++++++++++++--
+ tests/host/sim/ui_sim.c       |   2 +-
+ tests/host/uiFlowTest.c       |   6 ++
+ 18 files changed, 269 insertions(+), 136 deletions(-)
+
+diff --git a/core/m17/m17_config.h b/core/m17/m17_config.h
+index 6ab876e0..59340823 100644
+--- a/core/m17/m17_config.h
++++ b/core/m17/m17_config.h
+@@ -13,6 +13,7 @@ typedef struct {
+ 	uint8_t dest[M17_ADDR_BYTES];		// zero in storage means broadcast
+ 	uint8_t can;
+ 	uint8_t rx_check;
++	uint8_t vox;			// opt-in for M17, separate from FM VOX
+ } m17_config_t;
+ 
+ // Strict Base40 input. Lowercase is normalized; unsupported characters and all-space input are rejected.
+diff --git a/core/m17/m17_rx.c b/core/m17/m17_rx.c
+index 93d99498..c55a18b6 100644
+--- a/core/m17/m17_rx.c
++++ b/core/m17/m17_rx.c
+@@ -69,7 +69,7 @@ static bool read_link(m17_rx_t *rx)
+ 	    m17_crc16(bytes, 28) != crc)
+ 		return false;
+ #if CONFIG_M17_VOICE
+-	if (!m17_link_matches(&rx->config, bytes))
++	if (!rx->monitor && !m17_link_matches(&rx->config, bytes))
+ 		return false;
+ #endif
+ 	memcpy(rx->link, bytes, sizeof(rx->link));
+diff --git a/core/m17/m17_rx.h b/core/m17/m17_rx.h
+index e3bf56d4..3e6dd0d0 100644
+--- a/core/m17/m17_rx.h
++++ b/core/m17/m17_rx.h
+@@ -22,6 +22,7 @@ typedef struct {
+ 	bool linked, inverted;
+ #if CONFIG_M17_VOICE
+ 	m17_config_t config;
++	bool monitor;		// bypass access and address filtering, not framing or codec checks
+ #endif
+ } m17_rx_t;
+ 
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 7245c770..8553cf1b 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -7504,6 +7504,7 @@ static void bench_unkey(radio_sm_t *sm)
+ 	sm->bench_keyed = false;
+ 	board.radio->tx_off();
+ 	sm->view.state = RS_IDLE;
++	sm->view.tx_auto = sm->view.tot_warning = false;
+ 	outputs(sm);
+ 	changed(sm);
+ }
+@@ -7556,15 +7557,15 @@ static void bench_leave(radio_sm_t *sm, uint32_t now_ms)
+ }
+ 
+ #if CONFIG_AIR_RAW || CONFIG_M17_PTT_TEST
+-// The core's transmit checks, the transmitter on the channel's TX frequency at the lowest power, then the provider's
+-// tx_begin (the bench queued its first chunk). Off again after max_ms at most, or at the channel's time-out
+-static void bench_key(radio_sm_t *sm, uint16_t max_ms, uint32_t now_ms)
++// Key with the caller's power preset. Diagnostic bursts have a nonzero cap; normal voice uses only the
++// radio's configured TX timeout and physical PTT release, just like an ordinary over.
++static void bench_key(radio_sm_t *sm, uint8_t power, uint16_t max_ms, uint32_t now_ms)
+ {
+ 	static const subtone_t none = { TONE_NONE, 0 };
+-	if (!sm->air_bench || sm->bench_keyed || board.air == NULL || max_ms == 0 || tx_check(sm) != TXDENY_NONE) {
++	if (!sm->air_bench || sm->bench_keyed || board.air == NULL || tx_check(sm) != TXDENY_NONE) {
+ 		return;
+ 	}
+-	if (!key_tx(sm, sm->view.ch.tx_hz, RADIO_BW_12K5, 0, &none)) {	// level 0: the board's lowest (bench signals)
++	if (!key_tx(sm, sm->view.ch.tx_hz, RADIO_BW_12K5, power, &none)) {
+ 		return;
+ 	}
+ 	if (!board.air->tx_begin()) {
+@@ -7575,7 +7576,8 @@ static void bench_key(radio_sm_t *sm, uint16_t max_ms, uint32_t now_ms)
+ 	sm->bench_max_ms = max_ms;
+ 	sm->bench_key_ms = now_ms;
+ 	sm->view.state = RS_TX;
+-	sm->view.tx_auto = true;
++	sm->view.tx_auto = max_ms != 0;
++	sm->tot_warned = sm->view.tot_warning = false;
+ 	sm->view.last_tx_ms = now_ms != 0 ? now_ms : 1;
+ 	sm->view.tx_elapsed_ms = 0;
+ 	sm->tx_start_ms = now_ms;
+@@ -7583,18 +7585,25 @@ static void bench_key(radio_sm_t *sm, uint16_t max_ms, uint32_t now_ms)
+ 	changed(sm);
+ }
+ 
+-// The hard cap: the provider stops at once (its AIR_EV_TX_DONE still reaches the bench) and the transmitter goes off
+-static void bench_tick(radio_sm_t *sm, uint32_t now_ms)
++// The shorter of the diagnostic cap (if any) and the radio's configured timeout (if on).
++static bool bench_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	uint32_t cap = sm->bench_max_ms;
+-	if (sm->view.tot_s != 0 && (uint32_t)sm->view.tot_s * 1000u < cap) {
+-		cap = (uint32_t)sm->view.tot_s * 1000u;
+-	}
+-	sm->view.tx_elapsed_ms = now_ms - sm->bench_key_ms;
+-	if (sm->view.tx_elapsed_ms >= cap) {
++	uint32_t tot_ms = (uint32_t)sm->view.tot_s * 1000u;
++	if (tot_ms != 0 && (cap == 0 || tot_ms < cap))
++		cap = tot_ms;
++	uint32_t elapsed = now_ms - sm->bench_key_ms;
++	if (cap != 0 && elapsed >= cap) {
++		sm->view.tx_elapsed_ms = elapsed;
+ 		board.air->tx_abort();
+ 		bench_unkey(sm);
++		return true;
+ 	}
++	if (sm->bench_max_ms == 0)
++		tx_timer(sm, now_ms);
++	else
++		sm->view.tx_elapsed_ms = elapsed;
++	return false;
+ }
+ #endif
+ #endif
+@@ -7694,7 +7703,7 @@ static void m17_press(radio_sm_t *sm, int arg, uint32_t now_ms)
+ 	__atomic_store_n(&sm->m17_stop, false, __ATOMIC_RELEASE);
+ 	sm->m17_open = board.air->open(&m17_profile, m17_event, sm);
+ 	if (sm->m17_open && m17_fill(sm) && sm->m17_offset > 0 && m17_keys() == (M17_ARM | M17_PTT))
+-		bench_key(sm, M17_CAP_MS, now_ms);
++		bench_key(sm, 0, M17_CAP_MS, now_ms);
+ 	if (!sm->bench_keyed)
+ 		m17_close(sm, now_ms);
+ }
+@@ -7743,7 +7752,7 @@ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	enum { WINDOW_MS = 15000, SLICE_SAMPLES = 64, SLICES_PER_TICK = CONFIG_M17_VOICE ? 4 : 2, TARGET_WORK_US = 6500 };
+ 	const hal_baseband_t *bb = board.baseband;
+ 	unsigned keys = m17_keys();
+-	bool listen = (CONFIG_M17_VOICE || sm->m17_rx_host) ? keys == 0 : keys == M17_ARM;
++	bool listen = CONFIG_M17_VOICE ? !(keys & M17_PTT) : sm->m17_rx_host ? keys == 0 : keys == M17_ARM;
+ 	if (keys == 0)
+ 		sm->m17_rx_wait_release = false;
+ 	if (sm->m17_rx_open &&
+@@ -7775,6 +7784,7 @@ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	}
+ #if CONFIG_M17_VOICE
+ 	settings_m17_read(&m17_receiver.frame.config);	// takes effect at the next link header
++	m17_receiver.frame.monitor = sm->view.monitor;
+ #endif
+ 	int16_t pcm[SLICE_SAMPLES];
+ 	uint32_t start_us = bb->now_us();
+@@ -7802,6 +7812,8 @@ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	if (voice)
+ 		activity(sm, now_ms);
+ 	if (sm->view.state != (voice ? RS_RX : RS_IDLE)) {
++		if (!voice)
++			sm->view.last_rx_ms = now_ms != 0 ? now_ms : 1;
+ 		sm->view.state = voice ? RS_RX : RS_IDLE;
+ 		outputs(sm);
+ 		changed(sm);
+@@ -7832,12 +7844,12 @@ static void voice_tx_close(radio_sm_t *sm, uint32_t now_ms)
+ 	bench_leave(sm, now_ms);
+ }
+ 
+-static void voice_press(radio_sm_t *sm, int arg, uint32_t now_ms)
++static void voice_start(radio_sm_t *sm, bool vox, uint32_t now_ms)
+ {
+ 	unsigned keys = m17_keys();
+-	if (sm->m17_voice_open || arg != RADIO_PTT_LOCAL_TEST || !sm->m17_voice_armed ||
+-	    (keys != M17_PTT && keys != (M17_ARM | M17_PTT)) || ptt_line_stuck() || !m17_vfo(sm) || !board.air ||
+-	    !(board.air->fit(&m17_profile) & AIR_FIT_TX))
++	if (sm->m17_voice_open || sm->ptt || ptt_line_stuck() || !m17_vfo(sm) || !board.air ||
++	    !(board.air->fit(&m17_profile) & AIR_FIT_TX) ||
++	    (vox ? keys != 0 : !sm->m17_voice_armed || !(keys & M17_PTT)))
+ 		return;
+ 	sm->m17_voice_armed = false;
+ 	if (sm->m17_rx_open)
+@@ -7851,8 +7863,10 @@ static void voice_press(radio_sm_t *sm, int arg, uint32_t now_ms)
+ 	if (reason == TXDENY_NONE && !m17_address_decode(cfg.source, callsign))
+ 		reason = TXDENY_M17_CALLSIGN;
+ 	if (reason != TXDENY_NONE) {
+-		sm->ptt = true;	// let the common PTT-up path clear the refusal
+-		deny(sm, reason);
++		if (!vox) {
++			sm->ptt = true;	// let the common PTT-up path clear the refusal
++			deny(sm, reason);
++		}
+ 		return;
+ 	}
+ 	bench_enter(sm, now_ms);
+@@ -7864,28 +7878,33 @@ static void voice_press(radio_sm_t *sm, int arg, uint32_t now_ms)
+ 	sm->m17_voice_open = board.air->open(&m17_profile, voice_tx_event, sm);
+ 	if (sm->m17_voice_open && tx_check(sm) == TXDENY_NONE && m17_voice_tx_start(sm->m17_data_tx, &cfg) &&
+ 	    m17_voice_tx_fill(board.air, false) && m17_keys() == keys)
+-		bench_key(sm, sm->m17_data_tx ? 650 : 30000, now_ms);
++		bench_key(sm, sm->view.power, sm->m17_data_tx ? 650 : 0, now_ms);
+ 	if (!sm->bench_keyed)
+ 		voice_tx_close(sm, now_ms);
+ }
+ 
+ static void voice_tx_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+-	bench_tick(sm, now_ms);
++	bool timed_out = bench_tick(sm, now_ms);
+ 	unsigned keys = m17_keys();
+ 	if (sm->m17_data_tx && keys != (M17_ARM | M17_PTT)) {
+ 		voice_tx_close(sm, now_ms);
+ 		return;
+ 	}
+-	if (!sm->m17_data_tx && keys != M17_PTT && !sm->m17_voice_finishing) {
++	if (!sm->m17_data_tx && !sm->vox_keyed && !(keys & M17_PTT) && !sm->m17_voice_finishing) {
+ 		sm->m17_voice_finishing = true;
+ 		sm->m17_voice_release_ms = now_ms;
+ 	}
+ 	if (!sm->bench_keyed || tx_held(sm) || ptt_line_stuck() ||
+ 	    __atomic_load_n(&sm->m17_voice_done, __ATOMIC_ACQUIRE) ||
+ 	    (sm->m17_voice_finishing && now_ms - sm->m17_voice_release_ms > 650) ||
+-	    !m17_voice_tx_fill(board.air, sm->m17_voice_finishing))
++	    !m17_voice_tx_fill(board.air, sm->m17_voice_finishing)) {
+ 		voice_tx_close(sm, now_ms);
++		if (timed_out && !sm->m17_data_tx && (keys & M17_PTT)) {
++			sm->ptt = true;	// display the timeout until the ordinary PTT-up path clears it
++			deny(sm, TXDENY_TIMEOUT);
++		}
++	}
+ }
+ #endif
+ 
+@@ -8398,7 +8417,7 @@ static void use_settings(radio_sm_t *sm, const radio_settings_t *s, uint32_t now
+ 	}
+ #endif
+ #if CONFIG_VOX
+-	if (sm->vox_keyed && sm->set.vox == RADIO_VOX_OFF) {
++	if (sm->vox_keyed && sm->view.ch.mode != RADIO_MODE_M17 && sm->set.vox == RADIO_VOX_OFF) {
+ 		sm->vox_keyed = false;
+ 		sm->view.vox_keyed = false;
+ 		ptt_release(sm, false, now_ms);
+@@ -9379,7 +9398,9 @@ static void bench_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_m
+ 			bench_leave(sm, now_ms);
+ 		}
+ 	} else if (on) {
+-		bench_key(sm, (uint16_t)(req->arg2 > 0xFFFFu ? 0xFFFFu : req->arg2), now_ms);
++		// Raw diagnostic TX must still be bounded. A zero cap is reserved for normal local voice.
++		if (req->arg2 != 0)
++			bench_key(sm, 0, (uint16_t)(req->arg2 > 0xFFFFu ? 0xFFFFu : req->arg2), now_ms);
+ 	} else {
+ 		bench_unkey(sm);
+ 	}
+@@ -9394,7 +9415,15 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 	sm->led_now = now_ms;
+ #if CONFIG_M17_VOICE
+ 	if (req->type == RREQ_PTT && sm->view.ch.mode == RADIO_MODE_M17 && req->arg != 0) {
+-		voice_press(sm, req->arg, now_ms);
++		if (req->arg == RADIO_PTT_LOCAL_TEST) {
++			if (sm->m17_voice_open && sm->vox_keyed && (m17_keys() & M17_PTT) && !sm->m17_voice_finishing) {
++				// PTT takes over a voice-activated over without interrupting its stream.
++				sm->view.vox_keyed = sm->vox_keyed = false;
++				changed(sm);
++			} else {
++				voice_start(sm, false, now_ms);
++			}
++		}
+ 		return;
+ 	}
+ 	if (sm->m17_voice_open) {
+@@ -9415,9 +9444,10 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ #if CONFIG_M17_VOICE
+ 	if (sm->m17_rx_open && req->type == RREQ_MODE && req->arg == RADIO_MODE_M17)
+ 		return;
+-#endif
++#else
+ 	if (req->type == RREQ_MONITOR && m17_vfo(sm))
+-		return; // Physical SK1 owns the receive window; no speaker monitor here.
++		return;	// Physical SK1 starts the receive-only diagnostic
++#endif
+ #if CONFIG_M17_VOICE && CONFIG_SCAN
+ 	if (sm->view.ch.mode == RADIO_MODE_M17 &&
+ 	    (req->type == RREQ_SCAN || req->type == RREQ_SCAN_VFO
+@@ -9427,7 +9457,11 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 	    ))
+ 		return;	// an unavailable control should not interrupt a call
+ #endif
+-	if (sm->m17_rx_open) {
++	// These controls do not retune or take the modem. Do not reset its link or interrupt the speaker.
++	bool keep_rx = CONFIG_M17_VOICE && (req->type == RREQ_POWER || req->type == RREQ_MONITOR ||
++		req->type == RREQ_VOLUME || req->type == RREQ_VOLUME_OVERRIDE || req->type == RREQ_VOLUME_HOLD ||
++		req->type == RREQ_DMR_FOCUS || req->type == RREQ_BEEP);
++	if (sm->m17_rx_open && !keep_rx) {
+ 		sm->m17_rx_wait_release = true;
+ 		m17_rx_close(sm, now_ms);
+ 	}
+@@ -9498,10 +9532,7 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ #endif
+ 	case RREQ_PTT: ptt_request(sm, req, now_ms); break;
+ 	case RREQ_MONITOR: monitor_request(sm, req, now_ms); break;
+-	case RREQ_POWER:
+-		if (sm->view.ch.mode != RADIO_MODE_M17)
+-			power_request(sm, req);
+-		break;
++	case RREQ_POWER: power_request(sm, req); break;
+ 	case RREQ_VOLUME:
+ 		sm->vol_step = (uint8_t)(req->arg < 0 ? 0 : req->arg > RADIO_VOLUME_MAX ? RADIO_VOLUME_MAX : req->arg);
+ 		break;
+@@ -9899,11 +9930,14 @@ static uint8_t close_need(const radio_sm_t *sm, const radio_status_t *st, uint8_
+ #if CONFIG_VOX
+ static bool vox_enabled(const radio_sm_t *sm)
+ {
+-	if (sm->set.vox == RADIO_VOX_OFF || sm->set.vox_level == 0 || sm->view.ch.mode != RADIO_MODE_FM || sm->hotspot ||
+-			board.power == NULL || board.power->mic_level == NULL) {
++	if (sm->set.vox_level == 0 || sm->hotspot || board.power == NULL || board.power->mic_level == NULL)
+ 		return false;
+-	}
+-	return sm->set.vox == RADIO_VOX_ALL || sm->view.ch.vox;
++#if CONFIG_M17_VOICE
++	if (sm->view.ch.mode == RADIO_MODE_M17)
++		return SETTINGS_FIELD(m17.vox) == 1;
++#endif
++	return sm->view.ch.mode == RADIO_MODE_FM &&
++	       (sm->set.vox == RADIO_VOX_ALL || (sm->set.vox == RADIO_VOX_CHANNEL && sm->view.ch.vox));
+ }
+ 
+ // Key on voice, unkey vox_tail_ms after it stops. Never keyed by received audio (squelch open, monitor, just after)
+@@ -9927,8 +9961,16 @@ static void vox_poll(radio_sm_t *sm, uint32_t now_ms)
+ 		}
+ 		sm->vox_count = 0;
+ 		sm->vox_quiet_ms = 0;
+-		ptt_down(sm, now_ms);
+-		sm->vox_keyed = sm->ptt;
++#if CONFIG_M17_VOICE
++		if (sm->view.ch.mode == RADIO_MODE_M17) {
++			voice_start(sm, true, now_ms);
++			sm->vox_keyed = sm->m17_voice_open;
++		} else
++#endif
++		{
++			ptt_down(sm, now_ms);
++			sm->vox_keyed = sm->ptt;
++		}
+ 		sm->view.vox_keyed = sm->vox_keyed;
+ 		changed(sm);
+ 		return;
+@@ -9949,7 +9991,25 @@ static void vox_poll(radio_sm_t *sm, uint32_t now_ms)
+ 	} else if (now_ms - sm->vox_quiet_ms >= sm->set.vox_tail_ms) {
+ 		sm->vox_keyed = false;
+ 		sm->view.vox_keyed = false;
+-		ptt_release(sm, true, now_ms);
++#if CONFIG_M17_VOICE
++		if (sm->view.ch.mode == RADIO_MODE_M17) {
++			if (sm->m17_voice_open) {
++				sm->m17_voice_finishing = true;
++				sm->m17_voice_release_ms = now_ms;
++			}
++		} else
++#endif
++			ptt_release(sm, true, now_ms);
++		changed(sm);
++	}
++}
++
++static void vox_service(radio_sm_t *sm, uint32_t now_ms)
++{
++	vox_poll(sm, now_ms);
++	bool on = vox_enabled(sm);
++	if (on != sm->view.vox_on) {
++		sm->view.vox_on = on;
+ 		changed(sm);
+ 	}
+ }
+@@ -9986,6 +10046,18 @@ static int16_t rssi_held(radio_sm_t *sm, int16_t rssi_dbm)
+ }
+ #endif
+ 
++#if CONFIG_BEEP
++static void beep_poll(radio_sm_t *sm, bool shared, uint32_t now_ms)
++{
++	if (sm->beep_due != BEEP_NONE && (int32_t)(now_ms - sm->beep_due_ms) >= 0) {
++		uint8_t b = sm->beep_due;
++		sm->beep_due = BEEP_NONE;
++		beep(sm, b);
++	}
++	beep_service(shared, now_ms);
++}
++#endif
++
+ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	radio_status_t st;
+@@ -9993,6 +10065,14 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ 	if (sm->m17_rx_open || sm->m17_voice_open) {
+ 		follow_volume(sm);
+ 		battery_poll(sm, now_ms);
++#if CONFIG_BEEP
++		beep_poll(sm, sm->m17_voice_open || m17_voice_rx_active(), now_ms);
++#endif
++#if CONFIG_VOX
++		// The stock board mic-level input is independent of the digital receive tap.
++		if (!sm->m17_voice_open || sm->vox_keyed)
++			vox_service(sm, now_ms);
++#endif
+ 		return;
+ 	}
+ #elif CONFIG_M17_RX_TEST
+@@ -10020,13 +10100,7 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ 		radio_aes_poll(&sm->view.ch, sm->own_id, now_ms);
+ #endif
+ #if CONFIG_BEEP
+-	bool shared = voice_streaming();
+-	if (sm->beep_due != BEEP_NONE && (int32_t)(now_ms - sm->beep_due_ms) >= 0) {
+-		uint8_t b = sm->beep_due;
+-		sm->beep_due = BEEP_NONE;
+-		beep(sm, b);
+-	}
+-	beep_service(shared, now_ms);
++	beep_poll(sm, voice_streaming(), now_ms);
+ #endif
+ #if CONFIG_VIBRATE
+ 	vibe_service(now_ms, board.power != NULL ? board.power->vibrate : NULL);
+@@ -10126,11 +10200,7 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ #endif
+ #endif
+ #if CONFIG_VOX
+-	vox_poll(sm, now_ms);
+-	if (vox_enabled(sm) != sm->view.vox_on) {
+-		sm->view.vox_on = !sm->view.vox_on;
+-		changed(sm);
+-	}
++	vox_service(sm, now_ms);
+ #endif
+ #if CONFIG_DMR
+ 	if (sm->hotspot) {
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 032eb62d..9eff2638 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -369,7 +369,7 @@ typedef struct {
+ #if CONFIG_AIR_RAW || CONFIG_M17_PTT_TEST || CONFIG_M17_RX_TEST
+ 	bool air_bench;			// the debug link's air interface bench has the modem (RREQ_AIR_BENCH)
+ 	bool bench_keyed;		// ... and the transmitter keyed for it (RREQ_AIR_TX)
+-	uint16_t bench_max_ms;		// its cap
++	uint16_t bench_max_ms;		// diagnostic cap, 0 for normal voice (configured TX timeout only)
+ 	uint32_t bench_key_ms;		// when it keyed
+ 	uint8_t bench_seq;		// the latest bench request handled (radio_task.c waits for it)
+ #endif
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 7df18aa4..3046abad 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -517,11 +517,6 @@ msgctxt "M17_WHY_NO_DUAL"
+ msgid "Dual watch unavailable in M17"
+ msgstr "Doble escucha no disponible en M17"
+ 
+-#: core/ui/ui_app.c
+-msgctxt "M17_WHY_FIXED_POWER"
+-msgid "M17 uses the lowest power preset"
+-msgstr "M17 usa la potencia más baja"
+-
+ #: core/ui/ui_app.c
+ msgctxt "WHY_VFO_ONE_MODE_IN_BUILD"
+ msgid "VFO: one mode in this build"
+@@ -557,16 +552,16 @@ msgctxt "QUICK_WHY_FM_ONLY_BROADCAST"
+ msgid "FM only in the broadcast band"
+ msgstr "Solo FM en banda comercial"
+ 
+-#: core/ui/ui_app.c
+-msgctxt "QUICK_TOAST_VOX_OFF"
+-msgid "VOX off"
+-msgstr "VOX off"
+-
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_VOX_ON"
+ msgid "VOX on: speak to transmit"
+ msgstr "VOX on: habla para transmitir"
+ 
++#: core/ui/ui_app.c
++msgctxt "QUICK_TOAST_VOX_OFF"
++msgid "VOX off"
++msgstr "VOX off"
++
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_TIMESLOT_1"
+ msgid "Timeslot 1"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 73dc2a2c..b78adef7 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -517,11 +517,6 @@ msgctxt "M17_WHY_NO_DUAL"
+ msgid "Dual watch unavailable in M17"
+ msgstr "Double veille indisponible en M17"
+ 
+-#: core/ui/ui_app.c
+-msgctxt "M17_WHY_FIXED_POWER"
+-msgid "M17 uses the lowest power preset"
+-msgstr "M17 utilise la puissance minimale"
+-
+ #: core/ui/ui_app.c
+ msgctxt "WHY_VFO_ONE_MODE_IN_BUILD"
+ msgid "VFO: one mode in this build"
+@@ -557,16 +552,16 @@ msgctxt "QUICK_WHY_FM_ONLY_BROADCAST"
+ msgid "FM only in the broadcast band"
+ msgstr "FM seule (Radio FM)"
+ 
+-#: core/ui/ui_app.c
+-msgctxt "QUICK_TOAST_VOX_OFF"
+-msgid "VOX off"
+-msgstr "VOX désactivé"
+-
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_VOX_ON"
+ msgid "VOX on: speak to transmit"
+ msgstr "VOX on: parler p/ TX"
+ 
++#: core/ui/ui_app.c
++msgctxt "QUICK_TOAST_VOX_OFF"
++msgid "VOX off"
++msgstr "VOX désactivé"
++
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_TIMESLOT_1"
+ msgid "Timeslot 1"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 1c771601..f81418f3 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -517,11 +517,6 @@ msgctxt "M17_WHY_NO_DUAL"
+ msgid "Dual watch unavailable in M17"
+ msgstr "Doppio ascolto non disponibile in M17"
+ 
+-#: core/ui/ui_app.c
+-msgctxt "M17_WHY_FIXED_POWER"
+-msgid "M17 uses the lowest power preset"
+-msgstr "M17 usa la potenza minima"
+-
+ #: core/ui/ui_app.c
+ msgctxt "WHY_VFO_ONE_MODE_IN_BUILD"
+ msgid "VFO: one mode in this build"
+@@ -557,16 +552,16 @@ msgctxt "QUICK_WHY_FM_ONLY_BROADCAST"
+ msgid "FM only in the broadcast band"
+ msgstr "Solo FM in banda broadcast"
+ 
+-#: core/ui/ui_app.c
+-msgctxt "QUICK_TOAST_VOX_OFF"
+-msgid "VOX off"
+-msgstr "VOX off"
+-
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_VOX_ON"
+ msgid "VOX on: speak to transmit"
+ msgstr "VOX on: parla per trasmettere"
+ 
++#: core/ui/ui_app.c
++msgctxt "QUICK_TOAST_VOX_OFF"
++msgid "VOX off"
++msgstr "VOX off"
++
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_TIMESLOT_1"
+ msgid "Timeslot 1"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 797bd916..ebba4c86 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -519,11 +519,6 @@ msgctxt "M17_WHY_NO_DUAL"
+ msgid "Dual watch unavailable in M17"
+ msgstr "M17 模式不支持双守"
+ 
+-#: core/ui/ui_app.c
+-msgctxt "M17_WHY_FIXED_POWER"
+-msgid "M17 uses the lowest power preset"
+-msgstr "M17 使用最低功率"
+-
+ #: core/ui/ui_app.c
+ msgctxt "WHY_VFO_ONE_MODE_IN_BUILD"
+ msgid "VFO: one mode in this build"
+@@ -559,16 +554,16 @@ msgctxt "QUICK_WHY_FM_ONLY_BROADCAST"
+ msgid "FM only in the broadcast band"
+ msgstr "广播波段仅 FM"
+ 
+-#: core/ui/ui_app.c
+-msgctxt "QUICK_TOAST_VOX_OFF"
+-msgid "VOX off"
+-msgstr "VOX 关"
+-
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_VOX_ON"
+ msgid "VOX on: speak to transmit"
+ msgstr "VOX 开：说话即发射"
+ 
++#: core/ui/ui_app.c
++msgctxt "QUICK_TOAST_VOX_OFF"
++msgid "VOX off"
++msgstr "VOX 关"
++
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_TIMESLOT_1"
+ msgid "Timeslot 1"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index cad3a483..bb2793d3 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1426,14 +1426,10 @@ static void quick_unavailable(uint8_t kind)
+ 			ui_toast(TR(WHY_SCAN_NOT_IN_BUILD, "Scan: not in this build"));
+ 		}
+ 		break;
+-	case QT_POWER:
+-		ui_toast(TR(M17_WHY_FIXED_POWER, "M17 uses the lowest power preset"));
+-		break;
+ 	case QT_MODE: ui_toast(TR(WHY_VFO_ONE_MODE_IN_BUILD, "VFO: one mode in this build")); break;
+ 	case QT_TO_VFO: ui_toast(TR(WHY_VFO_NOT_IN_BUILD, "VFO: not in this build")); break;
+ 	case QT_VOX:
+-		ui_toast(view->ch.mode == RADIO_MODE_M17 ? TR(M17_WHY_FM_ONLY, "FM only: this is M17") :
+-			TR(WHY_VOX_NOT_ON_RADIO_YET, "VOX: not on this radio yet"));
++		ui_toast(TR(WHY_VOX_NOT_ON_RADIO_YET, "VOX: not on this radio yet"));
+ 		break;
+ 	default: ui_toast(TR(WHY_NOT_IN_BUILD, "Not in this build")); break;
+ 	}
+@@ -1462,10 +1458,7 @@ static void quick_monitor(uint8_t kind)
+ // the tile is TX freq and the monitor stays on its key)
+ void ui_monitor_toggle(void)
+ {
+-	if (view->ch.mode == RADIO_MODE_M17)
+-		ui_toast(TR(M17_WHY_FM_ONLY, "FM only: this is M17"));
+-	else
+-		quick_monitor(view->ch.mode == RADIO_MODE_DMR ? QT_HEAR_ALL : QT_MONITOR);
++	quick_monitor(view->ch.mode == RADIO_MODE_DMR ? QT_HEAR_ALL : QT_MONITOR);
+ }
+ 
+ static void quick_activate(int tile)
+@@ -1536,13 +1529,15 @@ static void quick_activate(int tile)
+ 	case QT_MONITOR:
+ 		quick_monitor(kind);
+ 		break;
+-	case QT_VOX:
+-		if (ui_svc_vox(!view->vox_on))
+-			ui_toast(view->vox_on ? TR(QUICK_TOAST_VOX_OFF, "VOX off") :
+-				TR(QUICK_TOAST_VOX_ON, "VOX on: speak to transmit"));
++	case QT_VOX: {
++		bool on = !view->vox_on;
++		if (ui_svc_vox(on))
++			ui_toast(on ? TR(QUICK_TOAST_VOX_ON, "VOX on: speak to transmit") :
++				TR(QUICK_TOAST_VOX_OFF, "VOX off"));
+ 		else
+ 			quick_unavailable(kind);
+ 		break;
++	}
+ 	case QT_SCAN:
+ #if CONFIG_DUAL_WATCH
+ 		ui_dual_key();		// tile 7 is Dual watch; a zone scan is in Tools > Scan
+@@ -1586,9 +1581,16 @@ static void quick_activate(int tile)
+ 		// A cycle tile over three steps, low / the board's default / high, each press the next one up, wrapping
+ 		// (information-architecture.md 5). Other levels come from the channel
+ 		uint8_t hi = board.power_count ? (uint8_t)(board.power_count - 1u) : 0;
+-		uint8_t next = view->power < board.power_default ? board.power_default : view->power < hi ? hi : 0;
+-		for (int n = next - view->power; n != 0; n += n > 0 ? -1 : 1)
+-			radio_req_power(n > 0 ? 1 : -1);
++		uint8_t next;
++		if (view->ch.mode == RADIO_MODE_M17) {
++			// Every calibrated preset is useful for M17 testing, including the intermediate levels.
++			next = view->power < hi ? (uint8_t)(view->power + 1u) : 0;
++			radio_req_power(1);
++		} else {
++			next = view->power < board.power_default ? board.power_default : view->power < hi ? hi : 0;
++			for (int n = next - view->power; n != 0; n += n > 0 ? -1 : 1)
++				radio_req_power(n > 0 ? 1 : -1);
++		}
+ 		static char msg[16];
+ 		sbuf_t b;
+ 		sb_init(&b, msg, sizeof msg);
+@@ -2284,10 +2286,7 @@ void ui_app_key(const input_event_t *ev)
+ 	if (ev->gesture == GESTURE_PRESS || ev->gesture == GESTURE_LONG) {
+ 		switch (ev->action) {
+ 		case ACT_POWER:
+-			if (view->ch.mode == RADIO_MODE_M17)
+-				quick_unavailable(QT_POWER);
+-			else
+-				radio_req_power(1);
++			radio_req_power(1);
+ 			return;
+ 		case ACT_ZONE_UP:
+ 		case ACT_ZONE_DOWN:
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 52f537e5..9d9abfc4 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -1265,7 +1265,8 @@ static void draw_chips(const radio_view_t *v, const ui_state_t *s)
+ 		char dest[M17_CALL_MAX + 1];
+ 		settings_m17_read(&m17);
+ 		sb_init(&b, buf, sizeof buf);
+-		sb_chr(&b, '#');
++		sb_str(&b, ui_power_name(v->power, v->ch.tx_hz));
++		sb_str(&b, " #");
+ 		sb_str(&b, m17_address_decode(m17.dest, dest) ? dest : TR(QUICK_VALUE_ALL, "All"));
+ 		sb_str(&b, " CAN ");
+ 		sb_u32(&b, m17.can & M17_CAN_MAX, 1);
+@@ -2471,7 +2472,7 @@ static void draw_home_large(const radio_view_t *v, const ui_state_t *s)
+ 	{
+ 		sb_str(&b, mode_word(v));
+ 		sb_chr(&b, ' ');
+-		sb_str(&b, ui_power_name(v->ch.mode == RADIO_MODE_M17 ? 0 : v->power, v->ch.tx_hz));
++		sb_str(&b, ui_power_name(v->power, v->ch.tx_hz));
+ 	}
+ 	f = large_font(buf, room, form, sizeof form);
+ 	gfx_text_fit(f, form, w, fit, sizeof fit);
+@@ -3726,10 +3727,6 @@ bool ui_quick_tile(int tile, const radio_view_t *v, const ui_state_t *s, char *l
+ 	sb_init(&b, value, value_len);
+ 	switch (kind) {
+ 	case QT_POWER:
+-		if (v->ch.mode == RADIO_MODE_M17) {
+-			sb_str(&b, ui_power_name(0, v->ch.tx_hz));	// M17 uses the lowest hardware preset
+-			return false;
+-		}
+ 		if (v->power != channel_power(v))
+ 			sb_str(&b, GLYPH_DOT);
+ 		sb_str(&b, ui_power_name(v->power, v->ch.tx_hz));
+@@ -3787,10 +3784,10 @@ bool ui_quick_tile(int tile, const radio_view_t *v, const ui_state_t *s, char *l
+ 		return v->vfo && (CONFIG_VFO_FM || CONFIG_VFO_DMR);
+ 	case QT_MONITOR:
+ 		sb_str(&b, v->monitor ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
+-		return feat(UI_FEAT_MONITOR_LATCH) && v->ch.mode != RADIO_MODE_M17;
++		return feat(UI_FEAT_MONITOR_LATCH);
+ 	case QT_VOX:
+ 		sb_str(&b, v->vox_on ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
+-		return feat(UI_FEAT_VOX) && v->ch.mode == RADIO_MODE_FM;
++		return feat(UI_FEAT_VOX) && (v->ch.mode == RADIO_MODE_FM || (CONFIG_M17_VOICE && v->ch.mode == RADIO_MODE_M17));
+ 	case QT_SCAN:
+ #if CONFIG_DUAL_WATCH
+ 		sb_str(&b, s->dual.on ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
+diff --git a/core/ui/ui_svc_radio.c b/core/ui/ui_svc_radio.c
+index 3ef2210d..2af228aa 100644
+--- a/core/ui/ui_svc_radio.c
++++ b/core/ui/ui_svc_radio.c
+@@ -6,6 +6,7 @@
+ // These are the strong definitions; ui_svc_stub.c keeps the weak ones for what other packages still have to provide.
+ #include "ui_svc.h"
+ #include "board.h"
++#include "hal_time.h"
+ #include "radio/radio.h"
+ #include "radio/beep.h"
+ #include "radio/vibe.h"
+@@ -82,7 +83,7 @@ bool ui_svc_monitor(bool on)
+ #endif
+ 
+ #if CONFIG_VOX
+-// VOX on every FM channel, or off (radio_settings_t.vox; saved by the radio core). view.vox_on says whether it listens.
++// VOX on every supported voice channel, or off (radio_settings_t.vox; saved by the radio core). view.vox_on says whether it listens.
+ // False on a radio that can't measure the mic (no mic_level): the radio core would never key, so "VOX on" would be wrong
+ bool ui_svc_vox(bool on)
+ {
+@@ -90,7 +91,15 @@ bool ui_svc_vox(bool on)
+ 		return false;
+ 	}
+ 	radio_settings_t was = *rs_copy();
+-	rs.vox = on ? RADIO_VOX_ALL : RADIO_VOX_OFF;
++#if CONFIG_M17_VOICE
++	radio_get_view(&ui_svc_view);
++	if (ui_svc_view.ch.mode == RADIO_MODE_M17) {
++		settings_t *st = settings_begin();
++		st->m17.vox = on;
++		settings_end(hal_millis());
++	} else
++#endif
++		rs.vox = on ? RADIO_VOX_ALL : RADIO_VOX_OFF;
+ 	if (on && rs.vox_level == 0) {
+ 		rs.vox_level = 5;
+ 	}
+diff --git a/docs/spec/settings-store.md b/docs/spec/settings-store.md
+index 5b9d35ba..17bdc7a4 100644
+--- a/docs/spec/settings-store.md
++++ b/docs/spec/settings-store.md
+@@ -158,7 +158,7 @@ callsign. The own DMR ID is always the codeplug's.
+ | APRS-IS client | `aprsis_ip` (the server's IPv4 address, 0 = off; appended for tcp), `aprsis_port` (0 = 14580; in the old `reserved5`), `aprsis_range_km` (the filter `m/<km>`, 0 = none; in the old `reserved3`) (`tcp-services.md` 7) |
+ | control station | `net_link_ip` (the radio's fixed link address, 0 = 192.168.10.1; in force with `net_flags` bit 2), 0 = off, the link by DMR ID (appended for dispatch after `aprsis_ip`, `usb-network.md` 5.4) |
+ | SNMP agent | `snmp_read_hash snmp_write_hash` (FNV-1a hashes of the communities, 0 = "public" / none; appended for snmp after `net_link_ip`), `snmp_rf_manager[3]` (the RF manager's DMR ID, little endian, 0 = none; in the old `reserved2[3]`), `snmp_flags` (in the old `reserved4`), `snmp_rf_gap_s` (0 = 60; in the APRS block's old `reserved7`); all zero = the defaults (`snmp.md` 6) |
+-| M17 | Page 1, appended after `aes_mi_res`: six-byte Base40 source (zero: no callsign, RX only), six-byte destination (zero: broadcast), four-bit CAN and an RX CAN check flag. Both settings bytes default to zero. Kept independently of the codeplug and DMR ID. VFO mode value 4 is M17; a build without it uses its default VFO mode. |
++| M17 | Page 1, appended after `aes_mi_res`: six-byte Base40 source (zero: no callsign, RX only), six-byte destination (zero: broadcast), four-bit CAN, an RX CAN check flag and an M17-only VOX enable. These setting bytes default to zero. FM VOX cannot enable M17 VOX. Kept independently of the codeplug and DMR ID. VFO mode value 4 is M17; a build without it uses its default VFO mode. |
+ | dual watch | `ui_flags` bit 7 (0x80) is talk back (Settings > Talk > Dual watch talk back; off = the bit clear, as in a record from before). Page 1: `dual_b`, the last B: 0 none, 1..1024 a codeplug channel number, 1025 the first VFO, 1026 the second. The UI looks the channel number up again at power-on, in A's zone first, then in the first zone that holds it; if it is gone, the picker opens ([dual-watch.md](../ux/dual-watch.md) 5). `dual_state` bit 0 (`SETTINGS_DUAL_ON`) says the watch was on: the UI starts it again at power-on, with `dual_b` as the channel that wasn't selected and bit 1 (`SETTINGS_DUAL_B_SEL`) set when B was the selected one |
+ | second VFO | Page 1: `vfo_index` (the VFO in use at power off, 0 or 1) and `vfo2_rx_hz` (0 = never set), `vfo2_tx_hz`, `vfo2_talk` (the DMR talk target: ID in bits 0-23, bit 31 private call), tone values and types, `vfo2_mode`, `vfo2_bw`, `vfo2_power` (`SETTINGS_UNSET8` = default), `vfo2_cc`, `vfo2_ts`: the first VFO's fields, unpacked. Dual watch gives each channel its own VFO ([radio-features.md](radio-features.md) 2.1). A record without page 1 reads as the first VFO in use and no second VFO frequency |
+ | dual watch wait | Page 1: `rs_dual_delay`, `radio_settings_t.dual_delay_ms` as n - 1 steps of 100 ms (1 = no wait, 11 = 1 s); 0 (never set, or no page 1) = the default, 1 s. Settings > Talk > Dual watch delay |
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index f8d7ec90..21f261bb 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -761,7 +761,7 @@ uiFlowTest: uiFlowTest.c $(UIDEPS)
+ 	$(CC) $(UIFLAGS) -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN=1 -o $@ uiFlowTest.c $(UIAPP) -lz
+ 
+ # The candidate's DM-1701 menu flow uses the same simulator and its flash-settings double.
+-M17_UI_FLAGS := -DCONFIG_NXDN=1 -DCONFIG_P25=0 -DCONFIG_M17_VOICE=1 -DCONFIG_BEEP=0 -DCONFIG_HOTSPOT=0 \
++M17_UI_FLAGS := -DCONFIG_NXDN=1 -DCONFIG_P25=0 -DCONFIG_M17_VOICE=1 -DCONFIG_HOTSPOT=0 \
+ 	-DCONFIG_APRS=0 -DCONFIG_USB_NETWORK=0 -DCONFIG_DMR_IP_GATEWAY=0
+ M17_UI_FRAME := $(filter-out %/m17_view.c,$(M17_SOURCES))
+ TESTS += uiFlowTestM17
+@@ -822,7 +822,7 @@ ui-sheets: uiSim
+ 	UI_GALLERY_COLORS="$(UI_GALLERY_COLORS)" ./uiSim --sheets out/sheets $(GEOM)
+ 
+ run: run-ui
+-run-ui: gfxTest gfxTestZh gfxFbEdgeTest i18nTest i18nTestNoLang i18nTestDefault uiFlowTest uiFlowTestNoColor uiFlowTestSatellite uiSim beepReel
++run-ui: uiFlowTestM17 gfxTest gfxTestZh gfxFbEdgeTest i18nTest i18nTestNoLang i18nTestDefault uiFlowTest uiFlowTestNoColor uiFlowTestSatellite uiSim beepReel
+ 	./gfxTest
+ 	./gfxTestZh
+ 	./gfxFbEdgeTest
+diff --git a/tests/host/m17VoiceLoopTest.c b/tests/host/m17VoiceLoopTest.c
+index b64614f7..d73ac64d 100644
+--- a/tests/host/m17VoiceLoopTest.c
++++ b/tests/host/m17VoiceLoopTest.c
+@@ -132,6 +132,9 @@ int main(int argc, char **argv)
+ 	air_chunk_t wrong = { .nsyms = 192, .sync_at = 0, .sync_id = 1, .hard = air_bytes + 144 };
+ 	m17_rx_chunk(&wrong, &rx);
+ 	assert(rx.stats.links == 0 && rx.stats.link_rejects == 1);
++	rx.monitor = true;
++	m17_rx_chunk(&wrong, &rx);
++	assert(rx.stats.links == 1 && rx.stats.link_rejects == 1);
+ 	fclose(speech);
+ 	return fclose(decoded);
+ }
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index fafcff06..28d48c0f 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -11934,6 +11934,9 @@ bool m17_voice_tx_fill(const hal_air_t *air, bool finish)
+ 	return air->tx_queue(&c);
+ }
+ 
++static uint8_t m17_mic_level;
++static uint8_t m17_mic(void) { return m17_mic_level; }
++
+ static void test_m17_menu_radio(void)
+ {
+ 	setup_codeplug();
+@@ -11967,6 +11970,15 @@ static void test_m17_menu_radio(void)
+ 	m17_voice_flip = true;
+ 	rx_keys(0);
+ 	CHECK(sm.view.state == RS_RX);
++	unsigned tap_before = tap_starts;
++	req(RREQ_MONITOR, 1);
++	rx_keys(2);
++	CHECK(sm.view.monitor && tap_enabled && sm.view.state == RS_RX);
++	req(RREQ_MONITOR, 0);
++	rx_keys(0);
++	req(RREQ_POWER, 1);
++	req(RREQ_VOLUME, 4);
++	CHECK(!sm.view.monitor && tap_enabled && tap_starts == tap_before && sm.view.state == RS_RX);
+ 	m17_voice_flip = false;
+ 	rx_keys(0);
+ 	CHECK(sm.view.state == RS_IDLE);
+@@ -11985,23 +11997,78 @@ static void test_m17_menu_radio(void)
+ 	st->m17.can = 13;
+ 	settings_end(now);
+ 	req(RREQ_VFO_TX, 146525000);	// separate RX and TX frequency
++	radio_settings_t rs = sm.set;
++	rs.tot_s = 45;
++	radio_sm_set_settings(&sm, &rs, now);
++	for (uint8_t p = 0; p < board.power_count; p++) {
++		req(RREQ_POWER, p - sm.view.power);
++		rx_keys(0);
++		physical_keys = 1;
++		req(RREQ_PTT, RADIO_PTT_LOCAL_TEST);
++		CHECK(hw.keyed && fair[0].open && hw.tx_hz == 146525000 && hw.tx_power == p && !m17_voice_tx_test_data);
++		air_ev(&fair[0], AIR_EV_TX_DONE, NULL);
++		rx_keys(0);
++		CHECK(!hw.keyed && !fair[0].open);
++	}
+ 	rx_keys(0);
+ 	physical_keys = 1;
+ 	req(RREQ_PTT, RADIO_PTT_LOCAL_TEST);
+-	CHECK(hw.keyed && fair[0].open && hw.tx_hz == 146525000 && hw.tx_power == 0 && !m17_voice_tx_test_data);
++	now += 31000u;
++	rx_keys(3);	// SK1 during a voice over must not end it
++	CHECK(hw.keyed && !sm.m17_voice_finishing);
++	now += 14000u;
++	rx_keys(1);
++	CHECK(!hw.keyed && sm.view.state == RS_TX_DENIED && sm.view.tx_deny == TXDENY_TIMEOUT);
++	rx_keys(0);
++	req(RREQ_PTT, 0);
++	CHECK(sm.view.state != RS_TX_DENIED);
++
++	rs.tot_s = 0;
++	radio_sm_set_settings(&sm, &rs, now);
+ 	rx_keys(0);
++	physical_keys = 1;
++	req(RREQ_PTT, RADIO_PTT_LOCAL_TEST);
++	now += 601000u;
++	rx_keys(1);
++	CHECK(hw.keyed && sm.view.tx_elapsed_ms >= 601000u);
++	rx_keys(0);
++	CHECK(sm.m17_voice_finishing);
+ 	air_ev(&fair[0], AIR_EV_TX_DONE, NULL);
+ 	rx_keys(0);
+-	CHECK(!hw.keyed && !fair[0].open);
+-	rx_keys(0);	// one neutral tick after the previous TX session closes
++	CHECK(!hw.keyed);
++	rx_keys(0);
+ 	physical_keys = 3;
+ 	req(RREQ_PTT, RADIO_PTT_LOCAL_TEST);
+-	CHECK(hw.keyed && m17_voice_tx_test_data);
+-	rx_keys(2);
+-	CHECK(!hw.keyed);
++	CHECK(hw.keyed && m17_voice_tx_test_data && hw.tx_power == board.power_count - 1);
++	now += 650;
++	rx_keys(3);
++	CHECK(!hw.keyed);	// the diagnostic keeps its cap even with the normal timeout off
+ 	physical_keys = 0;
+ 	boot();
+ 	CHECK(sm.view.vfo && sm.view.ch.mode == RADIO_MODE_M17 && sm.view.ch.tx_hz == 146525000 && !sm.view.scan);
++	CHECK(sm.view.power == board.power_count - 1 && sm.view.tot_s == 0);
++#if CONFIG_VOX
++	rs = sm.set;
++	rs.vox = RADIO_VOX_ALL;
++	rs.vox_level = 5;
++	rs.vox_tail_ms = 300;
++	radio_sm_set_settings(&sm, &rs, now);
++	fake_power.mic_level = m17_mic;
++	m17_mic_level = 100;
++	rx_keys(0);
++	poll_for(RADIO_VOX_ATTACK_POLLS * RADIO_POLL_MS);
++	CHECK(!sm.view.vox_on && !hw.keyed);	// an old FM VOX setting cannot key M17 on upgrade
++	CHECK(ui_svc_vox(true));
++	poll_for(RADIO_VOX_ATTACK_POLLS * RADIO_POLL_MS);
++	CHECK(sm.view.vox_on && sm.view.vox_keyed && hw.keyed && hw.tx_power == board.power_count - 1);
++	m17_mic_level = 0;
++	poll_for(400);
++	CHECK(!sm.view.vox_keyed && sm.m17_voice_finishing);
++	air_ev(&fair[0], AIR_EV_TX_DONE, NULL);
++	rx_keys(0);
++	CHECK(!hw.keyed);
++	fake_power.mic_level = NULL;
++#endif
+ 	req(RREQ_VFO, 0);
+ 	watch.arg = (int32_t)radio_dual_arg(&mem, true);
+ 	watch.arg2 = radio_dual_arg(&vfo, false);
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index faf752c1..dc1c817d 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -1996,7 +1996,7 @@ bool ui_svc_privacy(bool on)
+ bool ui_svc_monitor(bool on) { view.monitor = on; changed(); return true; }
+ bool ui_svc_vox(bool on)
+ {
+-	view.vox_on = on && view.ch.mode == RADIO_MODE_FM;
++	view.vox_on = on && (view.ch.mode == RADIO_MODE_FM || (CONFIG_M17_VOICE && view.ch.mode == RADIO_MODE_M17));
+ 	changed();
+ 	return true;
+ }
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 683d442c..7d324b06 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2375,6 +2375,12 @@ static const flow_t m17_flows[] = {
+ 	  "screen=m17-setup shows=0 hides=15", 5, false },
+ 	{ "M17 uses a single VFO after Mode reaches it", "vfokey dlmode:nxdn dualkey", "quick 4 back wait:1000",
+ 	  "screen=home dual=0 shows=M17", 3, false },
++	{ "M17 Quick Power changes the selected preset", "vfokey dlmode:m17", "quick 1 back",
++	  "screen=home power=5", 3, false },
++	{ "M17 side power key also changes the preset", "vfokey dlmode:m17", "powerkey",
++	  "screen=home power=5", 1, false },
++	{ "M17 exposes VOX", "vfokey dlmode:m17", "quick 6",
++	  "screen=quick toast=VOX_on:_speak_to_transmit", 2, false },
+ 	{ "M17 rejects shortcut dual watch", "vfokey dlmode:m17", "dualkey",
+ 	  "screen=home dual=0 toast=Dual_watch_unavailable_in_M17", 1, false },
+ 	{ "M17 rejects Quick dual watch", "vfokey dlmode:m17", "quick 7",
+-- 
+2.53.0
+
