@@ -3,7 +3,7 @@
 **Project:** M17 on-device firmware + host-assisted RADE BBFM  
 **Prepared:** 2026-11-24  
 **Audience:** Radio owner and Codex engineering agent  
-**Status:** Live-air M17 data testing on the DM-1701. Next session on native Linux.
+**Status:** Standalone DM-1701 M17 voice and six-frame data tests passed in both directions on native Linux on 2026-11-29. [Installed firmware and evidence](../notes/dm1701-m17-voice.md).
 
 **Recommended first development target:** Baofeng DM-1701  
 **Second target:** operator-confirmed DM-1801 Pro, board revision and cable still unverified.
@@ -21,11 +21,11 @@ The LibreSDR is the **reference RF source, receiver and measurement instrument**
 
 **Known purchases / inventory (verify on receipt):** one DM-1701 and one labeled DM-1801 arriving from Radioddity; one LibreSDR already present; one DR-1801UV already present. Earlier plans for two C62 and two DM-32UV radios were canceled. No DB25-D is required for this plan.
 
-### Current milestone order
+### M17 bench milestones
 
 1. **Carry the established transmitter to native Linux.** The DM-1701 already sends a complete data burst using the HR_C6000. GNU Radio decoded six of six frames at 425.525 MHz with a −750 Hz receiver correction. Use the private reference capture as a quick installation check on the new host. [Bench evidence](../notes/dm1701-m17-first-rf.md) and [Linux handoff](../notes/next-session.md).
-2. **Demonstrate the reverse link.** Implement handheld M17 reception, use the LibreSDR as a bounded reference transmitter, and compare the handheld's decoded bytes with the six transmitted payloads. Record sent, received and correct frame counts.
-3. **Demonstrate standalone voice.** Integrate Codec2, microphone, speaker and the needed PTT/UI behavior. Demonstrate intelligible speech in each direction against the SDR.
+2. **Handheld receive.** The DM-1701 verified all 96 expected data bytes on live RF from the LibreSDR.
+3. **Standalone voice.** The installed DM-1701 encoded its microphone on PTT and decoded M17 to its speaker. The operator confirmed intelligible speech in each direction. [Measurements](../notes/dm1701-m17-voice.md).
 
 The operator prefers short indoor, low-power on-air trials with separate stub antennas. Use a working configuration to attempt each milestone end to end. Keep the capture when a run fails and investigate the first stage that failed. Use a conducted fixture for calibrated input-level or sensitivity measurements. The detailed bring-up sections below remain references for those investigations.
 

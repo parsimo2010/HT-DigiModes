@@ -1,8 +1,8 @@
 # Native Linux bench handoff
 
-The live data receiver on the DM-1701 passed at revision `8c338aef`. With the radios about a foot apart on 425.525 MHz, the LibreSDR sent a 280 ms preamble at +50 dB device gain. The handheld acquired the link, decoded six frames, verified all 96 bytes and saw the end marker. Its matching private firmware and trace are under the directory named in `$KIT/radio/m17-trace-current`. The previous transmit image `4c6a56e5` remains the six-frame handheld TX fallback. [Receiver measurements](dm1701-m17-rx.md) · [Transmitter measurements](dm1701-m17-first-rf.md).
+**The installed DM-1701 firmware is `1d27b1a3`. Standalone M17 voice and data passed in both directions on 425.525 MHz.** The operator identified the complete phrase from the unplugged speaker, then transmitted a different phrase with normal PTT. The LibreSDR decoded every one of the 114 voice frames and the operator confirmed the recovered words and digits. The six-frame data burst also passed in both directions on this image. [Operating instructions, bench results and repeatable build](dm1701-m17-voice.md).
 
-Standalone voice is the active milestone. The host encoder produced 150 standard Codec2 3200 blocks for a three-second speech fixture. GNU Radio recovered all 1,200 bytes from a 75-frame M17 voice stream. On-radio testing must cover real microphone input, speaker playback, PTT release and speech in both directions.
+The matching private image is `rfoundry_dm1701_m17_voice_codec.bin` in the directory named in `current-voice-stage` under `$(cat "$KIT/radio/m17-trace-current")`. Its SHA-256 is `b33fc5cdc82a74ac9c8cae6b83a17490294bf0312fd9925359ed1e1c9001b477`. A fresh worktree reproduced it byte for byte. The same directory contains the loader preview, write log, calibration readback, voice counters and SDR recordings. The prior data RX and TX builds and the original stock recovery kit remain available privately. [Data receiver record](dm1701-m17-rx.md) · [Original transmitter record](dm1701-m17-first-rf.md).
 
 ## Historical setup and known reference replay
 

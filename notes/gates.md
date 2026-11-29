@@ -46,3 +46,8 @@ The operator then authorized revised image `84bdcdfc` and the bench test. The wr
 The operator authorized timestamp image `a1b6fc4c` and one LibreSDR burst with the same antennas, spacing, station identification and frequency. The application write completed and two readbacks matched the factory backup. The quiet check passed at about 8 ksample/s and the only gap was the expected startup gap. UHD completed one 0.382 s transmit operation at minimum gain, but the handheld decoded no valid link setup or payloads. That trial ended with `a1b6fc4c` installed. [Test evidence](dm1701-m17-rx.md#timestamp-corrected-build-a1b6fc4c).
 
 The operator authorized the receive-tap image `7202cbfd`. Its verified application-only write completed and two factory calibration readbacks matched. Each of five finite RF tests captured 111,616 uninterrupted samples from the handheld. With the radios about a foot apart the operator selected one +10 dB LibreSDR burst. Frontend B decoded all six exact payloads. The handheld input yielded no valid link or payload on replay. The radio finished on `7202cbfd`, idle at 425.525 MHz. [Capture and SDR verification](dm1701-m17-rx.md#raw-receive-capture-and-rf-verification-7202cbfd).
+
+
+## Standalone M17 on the DM-1701
+
+On 2026-11-29 revision `1d27b1a3` passed bidirectional voice and six-frame data testing on the operator’s radiated 425.525 MHz bench. The radio’s speaker and physical PTT were verified with the programming cable removed. All 976 application blocks were written, the factory calibration matched twice after reboot, and a clean build reproduced the private image. [Operating details and measurements](dm1701-m17-voice.md).

@@ -1,0 +1,706 @@
+From 1d27b1a3570c2aabdffe5b253839a247d6e1a876 Mon Sep 17 00:00:00 2001
+From: HT DigiModes Lab <lab@localhost>
+Date: Sun, 29 Nov 2026 14:42:46 -0700
+Subject: [PATCH] Keep M17 voice timing across missing samples and retain the
+ physical data test
+
+---
+ Makefile                               |   3 +
+ boards/uv380_family/input_uvf.c        |   7 +-
+ core/m17/m17_pcm.c                     |  34 ++++-
+ core/m17/m17_pcm.h                     |   4 +-
+ core/m17/m17_voice.c                   | 190 ++++++++++++++++---------
+ core/m17/m17_voice.h                   |   2 +-
+ core/radio/radio_sm.c                  |  19 ++-
+ core/radio/radio_sm.h                  |   2 +-
+ drivers/modem/hrc_common/hrc6000_air.c |  10 +-
+ drivers/modem/hrc_common/hrc6000_air.h |  12 +-
+ platform/stm32f4/hrc/dmr_glue.c        |  10 +-
+ tests/host/m17VoiceLoopTest.c          |  44 ++++--
+ 12 files changed, 234 insertions(+), 103 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index 990ba7e1..7d9063d8 100644
+--- a/Makefile
++++ b/Makefile
+@@ -451,6 +451,9 @@ endif
+ # unrolling and scheduling pay for their flash. LTO keeps each function's level
+ OPT_HOT ?= -O2
+ HOT_SRC := core/dmr/fec/dmrFec.c core/dmr/fec/dmrSoftBptc.c
++ifeq ($(CONFIG_M17_VOICE),y)
++HOT_SRC += core/m17/m17_pcm.c core/m17/m17_rx.c core/fec/conv.c core/fec/golay.c
++endif
+ $(filter $(HOT_SRC:%.c=$(BUILD)/%.o),$(APP_OBJ)): CFLAGS_APP += $(OPT_HOT)
+ 
+ $(filter %.o,$(APP_SRC:%.c=$(BUILD)/%.o)): $(BUILD)/%.o: %.c
+diff --git a/boards/uv380_family/input_uvf.c b/boards/uv380_family/input_uvf.c
+index 3978f8ff..645c52c7 100644
+--- a/boards/uv380_family/input_uvf.c
++++ b/boards/uv380_family/input_uvf.c
+@@ -57,7 +57,12 @@ static void init(void)
+ static uint32_t scan(void)
+ {
+ 	uint32_t raw = stm32_fsmc_keypad_scan(&keypad, NULL);
+-	if (!PIN_READ(PIN_PTT) || !PIN_READ(PIN_PTT_EXT)) {
++	// In the standalone voice build the programming plug can ground accessory PTT during insertion.
++	bool ptt = !PIN_READ(PIN_PTT);
++#if !CONFIG_M17_VOICE
++	ptt = ptt || !PIN_READ(PIN_PTT_EXT);
++#endif
++	if (ptt) {
+ 		raw |= 1u << KEY_PTT;
+ 	}
+ 	if (raw == last_raw) {
+diff --git a/core/m17/m17_pcm.c b/core/m17/m17_pcm.c
+index fa63d040..24c64f4e 100644
+--- a/core/m17/m17_pcm.c
++++ b/core/m17/m17_pcm.c
+@@ -104,8 +104,18 @@ static void receive_tick(m17_pcm_t *p, int sample)
+ 			consider(p, now, false);
+ 			if (delta < 3) return;
+ 			if (p->best == NO_FIT) {
+-				p->tracking = p->frame.linked = false;
+-				return;
++				// Keep the established 40 ms cadence through a brief fade. The actual
++				// payload still has to pass FEC and match this call's LICH fragment.
++				if (++p->missed > 4) {
++					p->tracking = p->frame.linked = false;
++					return;
++				}
++				p->candidate_at = p->next_sync;
++				p->candidate_center = p->center;
++				p->candidate_span = p->span;
++				p->candidate_id = p->frame.inverted ? 1 : 2;
++			} else {
++				p->missed = 0;
+ 			}
+ 		} else {
+ 			consider(p, now, true);
+@@ -146,12 +156,28 @@ void m17_pcm_feed(m17_pcm_t *p, int16_t *samples, uint16_t n, uint32_t first_us)
+ {
+ 	if (!n || n > M17_PCM_HALF) return;
+ 	int32_t delta = (int32_t)(first_us - p->next_us);
+-	if (!p->samples || delta < -2000 || delta > 2000) {
++	// Reads end within a 256-sample hardware half. Its timestamp is taken by the
++	// interrupt handler. Bounded service jitter is not a change of sample phase.
++	const int half_us = M17_PCM_HALF * 125;
++	if (!p->samples || delta < -half_us / 2 || delta > half_us / 2) {
++		bool resume = p->frame.linked && delta >= half_us / 2 && delta <= 4 * half_us;
++		uint32_t next_sync = p->last_sync + FRAME_TICKS;
+ 		air_chunk_t gap = { .flags = AIR_CHUNK_GAP, .sync_at = -1 };
+ 		m17_rx_chunk(&gap, &p->frame);
+ 		p->low_q8 = 0;
+ 		p->capturing = p->tracking = false;
+-		p->countdown = 0; p->best = NO_FIT;
++		p->countdown = p->missed = 0;
++		p->best = NO_FIT;
++		if (resume) {
++			// The hardware FIFO loses whole halves. Resume from the next intact
++			// sync after the matched filter has filled; retain the validated link.
++			unsigned lost = ((unsigned)delta + half_us / 2) / half_us;
++			p->ticks += lost * M17_PCM_HALF * 3u;
++			while ((int32_t)(next_sync - p->ticks) < 64)
++				next_sync += FRAME_TICKS;
++			p->next_sync = next_sync;
++			p->tracking = p->frame.linked = true;
++		}
+ 		memset(p->input, 0, sizeof(p->input));
+ 		memset(p->line, 0, sizeof(p->line));
+ 	}
+diff --git a/core/m17/m17_pcm.h b/core/m17/m17_pcm.h
+index 0d52d6e9..4d0f1fd3 100644
+--- a/core/m17/m17_pcm.h
++++ b/core/m17/m17_pcm.h
+@@ -8,7 +8,7 @@ enum { M17_PCM_RATE = 8000, M17_PCM_HALF = 256 };
+ typedef struct {
+ 	int16_t input[17], line[128];
+ 	uint32_t ticks, candidate_at, next_sync, last_sync, next_symbol;
+-	unsigned input_at, countdown, best, symbols;
++	unsigned input_at, countdown, best, symbols, missed;
+ 	int center, span, candidate_center, candidate_span;
+ 	uint8_t id, candidate_id;
+ 	bool capturing, tracking;
+@@ -19,7 +19,7 @@ typedef struct {
+ } m17_pcm_t;
+ 
+ bool m17_pcm_start(m17_pcm_t *p, uint32_t rate, uint16_t counts_per_khz, bool equalized);
+-// Consumes and reuses the caller-owned PCM block in place.
++// first_us is the acquisition time of the first 8 kHz sample, modulo 2^32.
+ void m17_pcm_feed(m17_pcm_t *p, int16_t *samples, uint16_t n, uint32_t first_us);
+ void m17_pcm_stats(const m17_pcm_t *p, bool active, m17_rx_stats_t *stats);
+ #endif
+diff --git a/core/m17/m17_voice.c b/core/m17/m17_voice.c
+index 1d9717df..99484e5d 100644
+--- a/core/m17/m17_voice.c
++++ b/core/m17/m17_voice.c
+@@ -10,9 +10,12 @@
+ 
+ enum { OFF, RECEIVE, TRANSMIT, QUEUE = 16 };
+ _Static_assert(CODEC2_SAMPLES_PER_FRAME == AUDIO_BLOCK_SAMPLES && CODEC2_BYTES_PER_FRAME == 8, "Codec2 3200");
+-static union { codec2_encoder_t enc; codec2_decoder_t dec; } codec;
++static union {
++	codec2_encoder_t enc;
++	codec2_decoder_t dec;
++} codec;
+ static volatile unsigned mode;
+-static bool audio_on, primed, routed, tx_final, pending_rx;
++static bool audio_on, primed, routed, tx_final, pending_rx, data_test;
+ static volatile bool last_queued;
+ static volatile uint32_t head, tail;
+ static uint8_t queue[QUEUE][8];
+@@ -25,11 +28,12 @@ static unsigned pending;
+ static uint16_t number;
+ 
+ #define LOAD(p) __atomic_load_n(&(p), __ATOMIC_ACQUIRE)
+-#define STORE(p,v) __atomic_store_n(&(p), (v), __ATOMIC_RELEASE)
++#define STORE(p, v) __atomic_store_n(&(p), (v), __ATOMIC_RELEASE)
+ 
+ static uint32_t hash_block(uint32_t hash, const uint8_t *data, unsigned n)
+ {
+-	for (unsigned i = 0; i < n; i++) hash = (hash ^ data[i]) * 16777619u;
++	for (unsigned i = 0; i < n; i++)
++		hash = (hash ^ data[i]) * 16777619u;
+ 	return hash;
+ }
+ 
+@@ -39,7 +43,8 @@ static unsigned peak(const int16_t *s)
+ 	for (unsigned i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+ 		int x = s[i];
+ 		unsigned a = x < 0 ? -x : x;
+-		if (a > max) max = a;
++		if (a > max)
++			max = a;
+ 	}
+ 	return max;
+ }
+@@ -50,20 +55,27 @@ static void audio_block(const int16_t *mic, int16_t *speaker, void *ctx)
+ 	unsigned h = LOAD(head), t = LOAD(tail);
+ 	memset(speaker, 0, AUDIO_BLOCK_SAMPLES * sizeof(*speaker));
+ 	if (LOAD(mode) == TRANSMIT) {
+-		if (h-t == QUEUE) { stats.drops++; return; }
++		if (h - t == QUEUE) {
++			stats.drops++;
++			return;
++		}
+ 		unsigned level = peak(mic);
+-		if (level > stats.mic_peak) stats.mic_peak = level;
++		if (level > stats.mic_peak)
++			stats.mic_peak = level;
+ 		codec2_encode(&codec.enc, queue[h % QUEUE], mic);
+-		STORE(head, h+1);
++		STORE(head, h + 1);
+ 		stats.encoded++;
+ 	} else if (LOAD(mode) == RECEIVE) {
+-		if (!primed && (h-t >= 4 || (last_queued && h!=t))) primed = true;
+-		if (!primed || h==t) return;
++		if (!primed && (h - t >= 4 || (last_queued && h != t)))
++			primed = true;
++		if (!primed || h == t)
++			return;
+ 		codec2_decode(&codec.dec, speaker, queue[t % QUEUE]);
+-		STORE(tail, t+1);
++		STORE(tail, t + 1);
+ 		stats.played++;
+ 		unsigned level = peak(speaker);
+-		if (level > stats.pcm_peak) stats.pcm_peak = level;
++		if (level > stats.pcm_peak)
++			stats.pcm_peak = level;
+ 	}
+ }
+ 
+@@ -72,10 +84,12 @@ void m17_voice_audio_stop(void)
+ 	STORE(mode, OFF);
+ 	if (audio_on) {
+ 		board.audio->stop();
+-		if (routed) board.audio->speaker_pcm(false);
++		if (routed)
++			board.audio->speaker_pcm(false);
+ 	}
+ 	routed = audio_on = primed = last_queued = pending_rx = false;
+-	STORE(head, 0); STORE(tail, 0);
++	STORE(head, 0);
++	STORE(tail, 0);
+ }
+ 
+ static bool audio_start(unsigned next)
+@@ -84,11 +98,14 @@ static bool audio_start(unsigned next)
+ 		return false;
+ 	m17_voice_audio_stop();
+ 	memset(&codec, 0, sizeof(codec));
+-	if (next == RECEIVE) codec2_decoder_init(&codec.dec);
+-	else codec2_encoder_init(&codec.enc);
++	if (next == RECEIVE)
++		codec2_decoder_init(&codec.dec);
++	else
++		codec2_encoder_init(&codec.enc);
+ 	STORE(mode, next);
+-	audio_on = board.audio->start(audio_block,NULL);
+-	if (!audio_on) STORE(mode, OFF);
++	audio_on = board.audio->start(audio_block, NULL);
++	if (!audio_on)
++		STORE(mode, OFF);
+ 	return audio_on;
+ }
+ 
+@@ -104,91 +121,130 @@ void m17_voice_link(void)
+ 
+ void m17_voice_payload(uint16_t num, const uint8_t data[16], bool last)
+ {
+-	if (LOAD(mode) != RECEIVE || (have_number && num == last_rx_number)) return;
++	if (LOAD(mode) != RECEIVE || (have_number && num == last_rx_number))
++		return;
+ 	have_number = true;
+ 	last_rx_number = num;
+ 	unsigned h = LOAD(head), t = LOAD(tail);
+-	if (h-t > QUEUE-2) { stats.drops++; return; }
++	if (h - t > QUEUE - 2) {
++		stats.drops++;
++		return;
++	}
+ 	memcpy(queue[h % QUEUE], data, 8);
+-	memcpy(queue[(h+1) % QUEUE], data+8, 8);
+-	STORE(head,h+2);
++	memcpy(queue[(h + 1) % QUEUE], data + 8, 8);
++	STORE(head, h + 2);
+ 	stats.rx_packets++;
+-	stats.rx_hash = hash_block(stats.rx_hash,data,16);
++	stats.rx_hash = hash_block(stats.rx_hash, data, 16);
+ 
+-	if (last) last_queued = true;
++	if (last)
++		last_queued = true;
+ }
+ 
+ void m17_voice_rx_service(uint32_t now_ms)
+ {
+-	if (pending_rx) audio_start(RECEIVE);
+-	if (LOAD(mode)!=RECEIVE) return;
+-	if (!routed && stats.rx_packets) { board.audio->speaker_pcm(true); routed = true; }
++	if (pending_rx)
++		audio_start(RECEIVE);
++	if (LOAD(mode) != RECEIVE)
++		return;
++	if (!routed && stats.rx_packets) {
++		board.audio->speaker_pcm(true);
++		routed = true;
++	}
+ 	// Use one wrapping clock for the stream and drain the board's few queued speaker blocks.
+ 	(void)now_ms;
+ 	uint32_t now = board.baseband->now_us();
+-	if (stats.played != prev_play) { prev_play = stats.played; last_play_us = now; }
+-	if (now-last_play_us > (last_queued ? 180000u : 500000u)) m17_voice_audio_stop();
++	if (stats.played != prev_play) {
++		prev_play = stats.played;
++		last_play_us = now;
++	}
++	if (now - last_play_us > (last_queued ? 180000u : 500000u))
++		m17_voice_audio_stop();
+ }
+ 
+-bool m17_voice_tx_start(void)
++bool m17_voice_tx_start(bool send_test_data)
+ {
+-	if (!audio_start(TRANSMIT)) return false;
++	data_test = send_test_data;
++	if (!data_test && !audio_start(TRANSMIT))
++		return false;
+ 	static const uint8_t source[6] = M17_STATION_BYTES;
+-	memset(link,0,sizeof(link)); memset(link,0xff,6); memcpy(link+6,source,6); link[13]=5;
+-	uint16_t crc=m17_crc16(link,28); link[28]=crc>>8;link[29]=(uint8_t)crc;
++	memset(link, 0, sizeof(link));
++	memset(link, 0xff, 6);
++	memcpy(link + 6, source, 6);
++	link[13] = data_test ? 3 : 5;
++	uint16_t crc = m17_crc16(link, 28);
++	link[28] = crc >> 8;
++	link[29] = (uint8_t)crc;
+ 	// Three 40 ms preambles allow the mic and transmitter to start before live speech.
+-	memset(packed,0x77,144);
+-	m17_link_frame(link,packed+144); pending=192; number=0; tx_final=false;
+-	stats.encoded=stats.tx_frames=stats.mic_peak=stats.drops=0;
+-	memset(last_half,0,sizeof(last_half));
++	memset(packed, 0x77, 144);
++	m17_link_frame(link, packed + 144);
++	pending = 192;
++	number = 0;
++	tx_final = false;
++	stats.encoded = stats.tx_frames = stats.mic_peak = stats.drops = 0;
++	memset(last_half, 0, sizeof(last_half));
+ 	return true;
+ }
+ 
+ static void append_frame(bool final)
+ {
+ 	uint8_t data[16];
+-	unsigned h=LOAD(head),t=LOAD(tail);
+-	for (unsigned i=0;i<2;i++) {
+-		if (t!=h) { memcpy(last_half,queue[t % QUEUE],8); t++; }
+-		memcpy(data+i*8,last_half,8);
++	unsigned h = LOAD(head), t = LOAD(tail);
++	for (unsigned i = 0; i < 2; i++) {
++		if (t != h) {
++			memcpy(last_half, queue[t % QUEUE], 8);
++			t++;
++		}
++		memcpy(data + i * 8, last_half, 8);
++	}
++	STORE(tail, t);
++	if (data_test) {
++		for (unsigned i = 0; i < sizeof(data); ++i)
++			data[i] = i;
+ 	}
+-	STORE(tail,t);
+-	unsigned part=number % 6;
+-	m17_stream_frame(link+5*part,part,number | (final ? 0x8000u : 0),data,packed+pending);
+-	pending+=48; number=(number+1)&0x7fff; stats.tx_frames++;
++	unsigned part = number % 6;
++	m17_stream_frame(link + 5 * part, part, number | (final ? 0x8000u : 0), data, packed + pending);
++	pending += 48;
++	number = (number + 1) & 0x7fff;
++	stats.tx_frames++;
+ 	if (final) {
+-		for (unsigned i=0;i<48;i+=2) { packed[pending++]=0x55;packed[pending++]=0x5d; }
+-		tx_final=true;
++		for (unsigned i = 0; i < 48; i += 2) {
++			packed[pending++] = 0x55;
++			packed[pending++] = 0x5d;
++		}
++		tx_final = true;
+ 	}
+ }
+ 
+ bool m17_voice_tx_fill(const hal_air_t *air, bool finish)
+ {
+ 	// Freeze the microphone queue on release. Keep its stored blocks until the end frame is queued.
+-	if (finish && LOAD(mode)==TRANSMIT) {
++	if (finish && LOAD(mode) == TRANSMIT) {
+ 		STORE(mode, OFF);
+-		if (audio_on) board.audio->stop();
+-		audio_on=false;
++		if (audio_on)
++			board.audio->stop();
++		audio_on = false;
+ 	}
+-	unsigned chunk=air->tx_chunk_syms/4;
+-	if (!chunk || chunk>sizeof(((air_tx_chunk_t *)0)->syms)) return false;
+-	while (air->tx_space()>0) {
+-		if (pending<chunk && !tx_final) {
+-			unsigned n=LOAD(head)-LOAD(tail);
+-			if (n<2 && !finish) return true;
+-			append_frame(finish && n<=2);
++	unsigned chunk = air->tx_chunk_syms / 4;
++	if (!chunk || chunk > sizeof(((air_tx_chunk_t *)0)->syms))
++		return false;
++	while (air->tx_space() > 0) {
++		if (pending < chunk && !tx_final) {
++			unsigned n = LOAD(head) - LOAD(tail);
++			if (!data_test && n < 2 && !finish)
++				return true;
++			append_frame(data_test ? number == 5 : finish && n <= 2);
+ 		}
+-		if (!pending || (pending<chunk && !tx_final)) return true;
+-		unsigned n=pending<chunk?pending:chunk;
+-		air_tx_chunk_t c = { .nsyms = n*4, .flags = tx_final && n==pending ? AIR_TX_LAST : 0 };
+-		memcpy(c.syms,packed,n);
+-		if (!air->tx_queue(&c)) return false;
+-		pending-=n; memmove(packed,packed+n,pending);
++		if (!pending || (pending < chunk && !tx_final))
++			return true;
++		unsigned n = pending < chunk ? pending : chunk;
++		air_tx_chunk_t c = {.nsyms = n * 4, .flags = tx_final && n == pending ? AIR_TX_LAST : 0};
++		memcpy(c.syms, packed, n);
++		if (!air->tx_queue(&c))
++			return false;
++		pending -= n;
++		memmove(packed, packed + n, pending);
+ 	}
+ 	return true;
+ }
+ 
+-void m17_voice_stats(m17_voice_stats_t *out)
+-{
+-	*out=stats;
+-}
++void m17_voice_stats(m17_voice_stats_t *out) { *out = stats; }
+diff --git a/core/m17/m17_voice.h b/core/m17/m17_voice.h
+index 6a7d4e32..3b031660 100644
+--- a/core/m17/m17_voice.h
++++ b/core/m17/m17_voice.h
+@@ -15,7 +15,7 @@ void m17_voice_link(void);
+ void m17_voice_payload(uint16_t number, const uint8_t data[16], bool last);
+ void m17_voice_rx_service(uint32_t now_ms);
+ void m17_voice_audio_stop(void);
+-bool m17_voice_tx_start(void);
++bool m17_voice_tx_start(bool send_test_data);
+ bool m17_voice_tx_fill(const hal_air_t *air, bool finish);
+ void m17_voice_stats(m17_voice_stats_t *out);
+ #endif
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index fcaf3855..45e6ca13 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -7730,7 +7730,7 @@ static void m17_rx_close(radio_sm_t *sm, uint32_t now_ms)
+ 
+ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+-	enum { WINDOW_MS = 15000, SLICE_SAMPLES = 64, SLICES_PER_TICK = 2, TARGET_WORK_US = 6500 };
++	enum { WINDOW_MS = 15000, SLICE_SAMPLES = 64, SLICES_PER_TICK = CONFIG_M17_VOICE ? 4 : 2, TARGET_WORK_US = 6500 };
+ 	const hal_baseband_t *bb = board.baseband;
+ 	unsigned keys = m17_keys();
+ 	bool listen = (CONFIG_M17_VOICE || sm->m17_rx_host) ? keys == 0 : keys == M17_ARM;
+@@ -7813,8 +7813,9 @@ static void voice_tx_close(radio_sm_t *sm, uint32_t now_ms)
+ 
+ static void voice_press(radio_sm_t *sm, int arg, uint32_t now_ms)
+ {
++	unsigned keys = m17_keys();
+ 	if (sm->m17_voice_open || arg != RADIO_PTT_LOCAL_TEST || !sm->m17_voice_armed ||
+-	    m17_keys() != M17_PTT || ptt_line_stuck() || !m17_vfo(sm) || !board.air ||
++	    (keys != M17_PTT && keys != (M17_ARM | M17_PTT)) || ptt_line_stuck() || !m17_vfo(sm) || !board.air ||
+ 	    !(board.air->fit(&m17_profile) & AIR_FIT_TX))
+ 		return;
+ 	sm->m17_voice_armed = false;
+@@ -7826,11 +7827,12 @@ static void voice_press(radio_sm_t *sm, int arg, uint32_t now_ms)
+ 	if (!sm->air_bench)
+ 		return;
+ 	sm->m17_voice_finishing = false;
++	sm->m17_data_tx = keys == (M17_ARM | M17_PTT);
+ 	__atomic_store_n(&sm->m17_voice_done, false, __ATOMIC_RELEASE);
+ 	sm->m17_voice_open = board.air->open(&m17_profile, voice_tx_event, sm);
+-	if (sm->m17_voice_open && tx_check(sm) == TXDENY_NONE && m17_voice_tx_start() &&
+-	    m17_voice_tx_fill(board.air, false) && m17_keys() == M17_PTT)
+-		bench_key(sm, 30000, now_ms);
++	if (sm->m17_voice_open && tx_check(sm) == TXDENY_NONE && m17_voice_tx_start(sm->m17_data_tx) &&
++	    m17_voice_tx_fill(board.air, false) && m17_keys() == keys)
++		bench_key(sm, sm->m17_data_tx ? 650 : 30000, now_ms);
+ 	if (!sm->bench_keyed)
+ 		voice_tx_close(sm, now_ms);
+ }
+@@ -7838,7 +7840,12 @@ static void voice_press(radio_sm_t *sm, int arg, uint32_t now_ms)
+ static void voice_tx_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	bench_tick(sm, now_ms);
+-	if (m17_keys() != M17_PTT && !sm->m17_voice_finishing) {
++	unsigned keys = m17_keys();
++	if (sm->m17_data_tx && keys != (M17_ARM | M17_PTT)) {
++		voice_tx_close(sm, now_ms);
++		return;
++	}
++	if (!sm->m17_data_tx && keys != M17_PTT && !sm->m17_voice_finishing) {
+ 		sm->m17_voice_finishing = true;
+ 		sm->m17_voice_release_ms = now_ms;
+ 	}
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 5e6c21c0..032eb62d 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -358,7 +358,7 @@ typedef struct {
+ #endif
+ #if CONFIG_M17_RX_TEST
+ #if CONFIG_M17_VOICE
+-	bool m17_voice_open, m17_voice_armed, m17_voice_done, m17_voice_finishing;
++	bool m17_voice_open, m17_data_tx, m17_voice_armed, m17_voice_done, m17_voice_finishing;
+ 	uint32_t m17_voice_release_ms;
+ #endif
+ 	bool m17_rx_open, m17_rx_host;
+diff --git a/drivers/modem/hrc_common/hrc6000_air.c b/drivers/modem/hrc_common/hrc6000_air.c
+index 866b2afd..72b5745a 100644
+--- a/drivers/modem/hrc_common/hrc6000_air.c
++++ b/drivers/modem/hrc_common/hrc6000_air.c
+@@ -115,7 +115,7 @@ static void notify(hrc6000_air_t *a)
+ 	}
+ }
+ 
+-_Static_assert(HRC6000_AIR_RING == 2 * HRC6000_AIR_COPY_HALF, "the ring is two copy halves");
++_Static_assert((HRC6000_AIR_RING & (HRC6000_AIR_RING - 1)) == 0, "ring wraps across the sample-counter rollover");
+ 
+ // --- Pure: fit, deviation, record layout ---
+ 
+@@ -332,7 +332,7 @@ static void write_pattern(hrc6000_air_t *a, const uint8_t *syms)
+ // The time of ring sample i: the halves are whole in the ring, each stamped when its interrupt came
+ static uint32_t sample_time(const hrc6000_air_t *a, uint32_t i)
+ {
+-	return a->t_half[(i / HALF) % 2u] + (i % HALF) * SAMPLE_US;
++	return a->t_half[(i / HALF) % HRC6000_AIR_HALVES] + (i % HALF) * SAMPLE_US;
+ }
+ 
+ // A new set-up to come (open, tap start, the board's mode entry, the close): copy_on reads the registers again
+@@ -439,8 +439,8 @@ static void take_half(hrc6000_air_t *a, uint32_t t)
+ 		const uint8_t *b = (const uint8_t *)(const void *)&dst[i];
+ 		dst[i] = (int16_t)(COPY_SIGN * (int16_t)(uint16_t)(b[0] << 8 | b[1]));
+ 	}
+-	a->t_half[(hd / HALF) % 2u] = t - (HALF - 1u) * SAMPLE_US;
+-	a->gap_half[(hd / HALF) % 2u] = a->cgap;
++	a->t_half[(hd / HALF) % HRC6000_AIR_HALVES] = t - (HALF - 1u) * SAMPLE_US;
++	a->gap_half[(hd / HALF) % HRC6000_AIR_HALVES] = a->cgap;
+ 	a->cgap = false;
+ 	__atomic_thread_fence(__ATOMIC_RELEASE);
+ 	a->rhead = hd + HALF;
+@@ -832,7 +832,7 @@ static void rx_samples(hrc6000_air_t *a)
+ 		if (t == h || !a->open) {
+ 			return;
+ 		}
+-		if (a->gap_half[(t / HALF) % 2u]) {
++		if (a->gap_half[(t / HALF) % HRC6000_AIR_HALVES]) {
+ 			air_softmodem_rx_reset(a->sm);	// lost samples or a new set-up before this half: timing starts over
+ 		}
+ 		uint32_t t0 = now(a);
+diff --git a/drivers/modem/hrc_common/hrc6000_air.h b/drivers/modem/hrc_common/hrc6000_air.h
+index 041fe133..7b4c0a9e 100644
+--- a/drivers/modem/hrc_common/hrc6000_air.h
++++ b/drivers/modem/hrc_common/hrc6000_air.h
+@@ -48,7 +48,13 @@
+ #define HRC6000_AIR_TIME_US	3000	// t_us accuracy: the receive delay through the chip is not measured
+ #define HRC6000_AIR_SYNC_AT	66	// where a detected sync sits in a record in air order
+ #define HRC6000_AIR_COPY_HALF	256	// samples per FM receive RAM half: 32 ms at 8 kHz
+-#define HRC6000_AIR_RING	512	// copy samples: two halves (a power of two)
++// Codec2 and the speaker FIFO can preempt the modem reader for several 32 ms hardware halves.
++#if CONFIG_M17_VOICE
++#define HRC6000_AIR_HALVES 8
++#else
++#define HRC6000_AIR_HALVES 2
++#endif
++#define HRC6000_AIR_RING (HRC6000_AIR_HALVES * HRC6000_AIR_COPY_HALF)
+ #define HRC6000_AIR_COPY_HZ	8000u
+ #define HRC6000_AIR_COPY_LO_HZ	0u	// the copy's band with the filters off, on a flat discriminator (10.6)
+ #define HRC6000_AIR_COPY_HI_HZ	3400u
+@@ -136,9 +142,9 @@ typedef struct hrc6000_air {
+ 	uint32_t t_copy;	// the last copy interrupt or the set-up: the watchdog's start
+ 	uint8_t copy_lost_flags;	// the system flags (0x82) the last restart found
+ 	volatile uint32_t rhead, rtail;	// ring samples, free running: the interrupt moves rhead, the task rtail
+-	uint32_t t_half[2];	// the time of each ring half's first sample
++	uint32_t t_half[HRC6000_AIR_HALVES];	// the time of each ring half's first sample
+ 	bool cgap;		// the next half taken does not follow the ring's last
+-	bool gap_half[2];	// ... per ring half as taken: the soft modem starts over there
++	bool gap_half[HRC6000_AIR_HALVES];	// ... per ring half as taken: the soft modem starts over there
+ 
+ 	// Receive through the correlator
+ 	bool rx_on;		// the profile can be received (AIR_FIT_RX)
+diff --git a/platform/stm32f4/hrc/dmr_glue.c b/platform/stm32f4/hrc/dmr_glue.c
+index 0f534adc..2322dfa1 100644
+--- a/platform/stm32f4/hrc/dmr_glue.c
++++ b/platform/stm32f4/hrc/dmr_glue.c
+@@ -56,7 +56,13 @@ typedef struct {
+ 	hrc6000_air_t a;
+ 	hrc6000_air_buf_t b;
+ } __attribute__((may_alias)) air_mem_t;
++#if CONFIG_M17_VOICE
++static air_mem_t voice_air;
++#define AIR_MEM (&voice_air)
++#else
+ _Static_assert(sizeof(air_mem_t) <= sizeof(eng.evq), "the air session no longer fits the slot engine's event queue");
++#define AIR_MEM ((air_mem_t *)(void *)eng.evq)
++#endif
+ // ... and the soft modem of a session that receives through the FM copy lives in the engine's transmit queue
+ // (a queue of bytes: the state starts at its first address aligned for it, or the first aligned access faults)
+ #define AIR_SM_ALIGN	(_Alignof(air_softmodem_t))
+@@ -64,7 +70,7 @@ _Static_assert(sizeof(air_softmodem_t) + AIR_SM_ALIGN - 1u <= sizeof(eng.txq),
+ 	       "the soft modem no longer fits the slot engine's TX queue");
+ #define AIR_SM \
+ 	((air_softmodem_t *)(void *)(((uintptr_t)(void *)eng.txq + AIR_SM_ALIGN - 1u) & ~(uintptr_t)(AIR_SM_ALIGN - 1u)))
+-#define AIR		(&((air_mem_t *)(void *)eng.evq)->a)
++#define AIR		(&AIR_MEM->a)
+ static volatile bool air_on;
+ static air_event_cb_t air_cb;
+ static void *air_ctx;
+@@ -956,7 +962,7 @@ static void air_take(void)
+ 	eng.evq_tail = eng.evq_head;	// what the engine left is dropped: its queue is the session's memory now
+ 	eng.txq_tail = eng.txq_head;
+ 	air_lost.seen = 0;	// the session's stats start at 0
+-	hrc6000_air_init(AIR, eng.dev, &ops, &((air_mem_t *)(void *)eng.evq)->b, AIR_SM,
++	hrc6000_air_init(AIR, eng.dev, &ops, &AIR_MEM->b, AIR_SM,
+ 			 air_tap());
+ }
+ 
+diff --git a/tests/host/m17VoiceLoopTest.c b/tests/host/m17VoiceLoopTest.c
+index ae0dc669..94b59a3f 100644
+--- a/tests/host/m17VoiceLoopTest.c
++++ b/tests/host/m17VoiceLoopTest.c
+@@ -14,7 +14,12 @@ static uint8_t air_bytes[20000];
+ static size_t used;
+ 
+ static uint32_t now(void) { return clock_us; }
+-static bool start(audio_block_cb_t cb, void *ctx) { (void)ctx; audio = cb; return true; }
++static bool start(audio_block_cb_t cb, void *ctx)
++{
++	(void)ctx;
++	audio = cb;
++	return true;
++}
+ static void stop(void) { audio = NULL; }
+ static void route(bool on) { speaker = on; }
+ static uint8_t space(void) { return 1; }
+@@ -28,16 +33,16 @@ static bool enqueue(const air_tx_chunk_t *c)
+ 	used += c->nsyms / 4;
+ 	return true;
+ }
+-static const hal_air_t air = { .tx_space = space, .tx_queue = enqueue, .tx_chunk_syms = 144 };
+-static const hal_audio_t sound = { .start = start, .stop = stop, .speaker_pcm = route };
+-static const hal_baseband_t base = { .now_us = now };
+-const board_t board = { .audio = &sound, .baseband = &base };
++static const hal_air_t air = {.tx_space = space, .tx_queue = enqueue, .tx_chunk_syms = 144};
++static const hal_audio_t sound = {.start = start, .stop = stop, .speaker_pcm = route};
++static const hal_baseband_t base = {.now_us = now};
++const board_t board = {.audio = &sound, .baseband = &base};
+ 
+ int main(int argc, char **argv)
+ {
+ 	assert(argc == 3);
+ 	FILE *speech = fopen(argv[1], "rb"), *decoded = fopen(argv[2], "wb");
+-	assert(speech && decoded && m17_voice_tx_start() && m17_voice_tx_fill(&air, false));
++	assert(speech && decoded && m17_voice_tx_start(false) && m17_voice_tx_fill(&air, false));
+ 	int16_t mic[AUDIO_BLOCK_SAMPLES], pcm[AUDIO_BLOCK_SAMPLES];
+ 	unsigned blocks = 0;
+ 	while (fread(mic, sizeof(*mic), AUDIO_BLOCK_SAMPLES, speech) == AUDIO_BLOCK_SAMPLES) {
+@@ -49,18 +54,21 @@ int main(int argc, char **argv)
+ 	assert(used % 48 == 0 && blocks > 6);
+ 	m17_rx_t rx = {0};
+ 	for (size_t i = 144; i < used - 48; i += 48) {
+-		air_chunk_t c = { .nsyms = 144, .sync_at = 0, .sync_id = i == 144 ? 1 : 2, .hard = air_bytes + i };
++		air_chunk_t c = {.nsyms = 144, .sync_at = 0, .sync_id = i == 144 ? 1 : 2, .hard = air_bytes + i};
+ 		m17_rx_chunk(&c, &rx);
+ 		c.nsyms = 48;
+ 		c.sync_at = -1;
+ 		c.hard += 36;
+ 		m17_rx_chunk(&c, &rx);
+ 		m17_voice_rx_service(0);
+-		if (i == 144) continue;
++		if (i == 144)
++			continue;
+ 		for (unsigned half = 0; half < 2; half++) {
+ 			memset(pcm, 0, sizeof(pcm));
+ 			audio(mic, pcm, NULL);
+-			if (i > 192) assert(fwrite(pcm, sizeof(*pcm), AUDIO_BLOCK_SAMPLES, decoded) == AUDIO_BLOCK_SAMPLES);
++			if (i > 192)
++				assert(fwrite(pcm, sizeof(*pcm), AUDIO_BLOCK_SAMPLES, decoded) ==
++				       AUDIO_BLOCK_SAMPLES);
+ 			clock_us += 20000;
+ 			m17_voice_rx_service(0);
+ 		}
+@@ -78,8 +86,22 @@ int main(int argc, char **argv)
+ 	m17_voice_stats(&st);
+ 	assert(!audio && !speaker && st.drops == 0 && st.encoded == blocks);
+ 	assert(st.rx_packets * 2 == st.played && st.tx_frames == st.rx_packets && st.pcm_peak > 0);
+-	printf("%u mic blocks, %u M17 frames, %u speaker blocks, peak %u, zero drops\n",
+-	       blocks, st.rx_packets, st.played, st.pcm_peak);
++	printf("%u mic blocks, %u M17 frames, %u speaker blocks, peak %u, zero drops\n", blocks, st.rx_packets,
++	       st.played, st.pcm_peak);
++	// The original six-frame data test uses the same station ID and modem on the voice image.
++	used = 0;
++	last = false;
++	assert(m17_voice_tx_start(true) && !audio && m17_voice_tx_fill(&air, false) && last);
++	memset(&rx, 0, sizeof(rx));
++	for (size_t i = 144; i < used - 48; i += 48) {
++		air_chunk_t c = {.nsyms = 144, .sync_at = 0, .sync_id = i == 144 ? 1 : 2, .hard = air_bytes + i};
++		m17_rx_chunk(&c, &rx);
++		c.nsyms = 48;
++		c.sync_at = -1;
++		c.hard += 36;
++		m17_rx_chunk(&c, &rx);
++	}
++	assert(rx.stats.frames == 6 && rx.stats.ramp == 63 && rx.stats.ends == 1);
+ 	fclose(speech);
+ 	return fclose(decoded);
+ }
+-- 
+2.53.0
+
