@@ -1,8 +1,8 @@
-# Next session on native Linux
+# Native Linux bench handoff
 
-**Start with the installed radio.** The DM-1701 runs receive-only `7202cbfd`, with timestamped USB capture available. At one foot on 425.525 MHz, one approved +10 dB LibreSDR burst with a 280 ms preamble decoded on its second RF frontend with all 96 bytes correct. Both firmware decoder paths recovered zero frames from the handheld’s simultaneous 8 kHz recording. The handheld samples were continuous but showed no clear burst. [Measurements, image and offline replay](dm1701-m17-rx.md#raw-receive-capture-and-rf-verification-7202cbfd).
+The live data receiver on the DM-1701 passed at revision `8c338aef`. With the radios about a foot apart on 425.525 MHz, the LibreSDR sent a 280 ms preamble at +50 dB device gain. The handheld acquired the link, decoded six frames, verified all 96 bytes and saw the end marker. Its matching private firmware and trace are under the directory named in `$KIT/radio/m17-trace-current`. The previous transmit image `4c6a56e5` remains the six-frame handheld TX fallback. [Receiver measurements](dm1701-m17-rx.md) · [Transmitter measurements](dm1701-m17-first-rf.md).
 
-The next measurement is ordinary FM signal strength at the handheld during a known SDR burst, followed by the modem input route if the FM receiver responds. The idle VFO already provides signal-strength readings over USB. The backed-up handheld TX build `4c6a56e5` remains the tested fallback for the opposite direction, alongside the Radioddity V02.03 CSV stock recovery image. [Native setup](native-linux-bench.md) · [First handheld transmission](dm1701-m17-first-rf.md).
+Standalone voice is the active milestone. The host encoder produced 150 standard Codec2 3200 blocks for a three-second speech fixture. GNU Radio recovered all 1,200 bytes from a 75-frame M17 voice stream. On-radio testing must cover real microphone input, speaker playback, PTT release and speech in both directions.
 
 ## Historical setup and known reference replay
 

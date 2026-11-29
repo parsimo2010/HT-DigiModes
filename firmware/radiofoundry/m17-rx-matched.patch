@@ -1,0 +1,454 @@
+From 8c338aefb10559058148a02037d10c829eeb19cc Mon Sep 17 00:00:00 2001
+From: HT DigiModes Lab <lab@localhost>
+Date: Sun, 29 Nov 2026 14:21:14 -0700
+Subject: [PATCH] Recover M17 frames with a matched filter and tracked frame
+ clock
+
+---
+ core/debuglink/debuglink_air.c   |   6 +
+ core/debuglink/debuglink_proto.h |   1 +
+ core/m17/m17_pcm.c               | 187 ++++++++++++++++++++++++++-----
+ core/m17/m17_pcm.h               |   7 +-
+ core/radio/radio.h               |   3 +
+ core/radio/radio_sm.c            |  20 +++-
+ core/radio/radio_sm.h            |   3 +-
+ core/radio/radio_task.c          |   8 ++
+ docs/spec/debuglink.md           |   2 +-
+ tests/host/radioCoreTest.c       |  10 ++
+ tools/rfoundry_debug.py          |   4 +-
+ 11 files changed, 217 insertions(+), 34 deletions(-)
+
+diff --git a/core/debuglink/debuglink_air.c b/core/debuglink/debuglink_air.c
+index 5b56078f..e0995ab5 100644
+--- a/core/debuglink/debuglink_air.c
++++ b/core/debuglink/debuglink_air.c
+@@ -464,6 +464,12 @@ size_t debuglink_cmd_air(const uint8_t *req, uint16_t len, uint8_t *out, size_t
+ 	if (len < 1) {
+ 		return status(out, DL_ST_BAD_ARG);
+ 	}
++	#if CONFIG_M17_RX_TEST
++	if (req[0] == DL_AIR_OP_M17_LISTEN) {
++		if (len != 1) return status(out, DL_ST_BAD_ARG);
++		return status(out, !tap_on && !open_on && radio_req_m17_listen() ? DL_ST_OK : DL_ST_BUSY);
++	}
++#endif
+ 	// A receive-only image exposes the sample tap. Reject provider sessions and all TX operations.
+ 	if (CONFIG_M17_RX_TEST && req[0] > DL_AIR_OP_TAP_STOP)
+ 		return status(out, DL_ST_REFUSED);
+diff --git a/core/debuglink/debuglink_proto.h b/core/debuglink/debuglink_proto.h
+index c41924e2..6d4a769c 100644
+--- a/core/debuglink/debuglink_proto.h
++++ b/core/debuglink/debuglink_proto.h
+@@ -89,6 +89,7 @@ enum {
+ 	DL_AIR_OP_TX_DATA	= 8,	// flags u8, nsyms u8, packed symbols -> space u8 (busy: queue full)
+ 	DL_AIR_OP_TX_KEY	= 9,	// max_ms u16 -> none
+ 	DL_AIR_OP_TX_END	= 10,	// none -> none
++	DL_AIR_OP_M17_LISTEN    = 12,   // request one 15 second receive window
+ 	DL_AIR_OP_TX_ABORT	= 11,	// none -> none
+ };
+ 
+diff --git a/core/m17/m17_pcm.c b/core/m17/m17_pcm.c
+index 99981051..fa63d040 100644
+--- a/core/m17/m17_pcm.c
++++ b/core/m17/m17_pcm.c
+@@ -1,48 +1,185 @@
+ // SPDX-License-Identifier: MIT
+-// Decode one path at a time. A bounded inverse high-pass can compensate for a tap's low-end rolloff.
++// Copyright (c) 2026 HT DigiModes Lab
++// Matched filtering at five samples per symbol. A valid link establishes a 192-symbol frame clock.
+ #include <limits.h>
+ #include <string.h>
+ #include "m17_pcm.h"
+ 
+-// Keep the receive driver boundary callable in the exact-image ARM regression even under LTO.
++#define SPS 5u
++#define FRAME_TICKS (192u * SPS)
++#define NO_FIT UINT_MAX
++
++// 50% root-raised cosine, ten symbols, Q14. Three phases interpolate the 8 kHz tap to 24 kHz.
++static const int16_t taps[3][17] = {
++	{-6, 20, -60, 150, -191, 416, -1132, 859, 10113, 7384, -1041, -333, 224, -131, 148, -99, 64},
++	{49, -56, 48, 30, -53, 262, -1579, 3925, 11135, 3925, -1579, 262, -53, 30, 48, -56, 49},
++	{64, -99, 148, -131, 224, -333, -1041, 7384, 10113, 859, -1132, 416, -191, 150, -60, 20, -6},
++};
++
++static int recent(const m17_pcm_t *p, uint32_t tick)
++{
++	return p->line[tick & 127u];
++}
++
++// 0x55F7 and 0xFF5D are inverses. The two group means fit both baseline and outer deviation.
++static unsigned fit(m17_pcm_t *p, uint32_t end, bool need_preamble, int *center, int *span, uint8_t *id)
++{
++	static const int8_t signs[8] = {1,1,1,1,-1,-1,1,-1};
++	int x[8], pos = 0, neg = 0;
++	for (unsigned i = 0; i < 8; i++) {
++		x[i] = recent(p, end - (7u-i) * SPS);
++		if (signs[i] > 0) pos += x[i];
++		else neg += x[i];
++	}
++	pos /= 5; neg /= 3;
++	int diff = pos - neg;
++	unsigned width = diff < 0 ? -diff : diff;
++	if (width < 12)
++		return NO_FIT;
++	int mid = (pos + neg) / 2;
++	unsigned err = 0;
++	for (unsigned i = 0; i < 8; i++) {
++		int e = x[i] - (signs[i] > 0 ? pos : neg);
++		err += e * e;
++	}
++	unsigned square = width * width;
++	if (err > square / 6)
++		return NO_FIT;
++	if (need_preamble) {
++		unsigned transitions = 0;
++		bool prev = recent(p, end - 20u*SPS) > mid;
++		for (unsigned i = 19; i >= 8; i--) {
++			bool high = recent(p, end - i*SPS) > mid;
++			transitions += high != prev;
++			prev = high;
++		}
++		if (transitions < 10)
++			return NO_FIT;
++	}
++	*id = diff > 0 ? 1 : 2;
++	*center = mid;
++	*span = (int)width;
++	return (unsigned)((uint64_t)err * 1024 / square);
++}
++
++static void consider(m17_pcm_t *p, uint32_t now, bool preamble)
++{
++	int center, span;
++	uint8_t id;
++	unsigned q = fit(p, now, preamble, &center, &span, &id);
++	if (q < p->best) {
++		p->best = q;
++		p->candidate_at = now;
++		p->candidate_center = center;
++		p->candidate_span = span;
++		p->candidate_id = id;
++	}
++}
++
++static void start_frame(m17_pcm_t *p)
++{
++	p->center = p->candidate_center;
++	p->span = p->candidate_span;
++	p->id = p->candidate_id;
++	p->last_sync = p->candidate_at;
++	p->next_symbol = p->last_sync + SPS;
++	p->symbols = 8;
++	p->capturing = true;
++	p->best = NO_FIT;
++	int8_t sync[8];
++	for (unsigned i = 0; i < 8; i++)
++		sync[i] = ((i < 4 || i == 6) == (p->id == 1)) ? 96 : -96;
++	air_chunk_t c = { .nsyms = 8, .sync_at = 0, .sync_id = p->id, .soft = sync };
++	m17_rx_chunk(&c, &p->frame);
++}
++
++static void receive_tick(m17_pcm_t *p, int sample)
++{
++	uint32_t now = p->ticks++;
++	p->line[now & 127u] = (int16_t)sample;
++	if (!p->capturing) {
++		if (p->tracking) {
++			int32_t delta = (int32_t)(now - p->next_sync);
++			if (delta < -3) return;
++			consider(p, now, false);
++			if (delta < 3) return;
++			if (p->best == NO_FIT) {
++				p->tracking = p->frame.linked = false;
++				return;
++			}
++		} else {
++			consider(p, now, true);
++			if (!p->countdown) {
++				if (p->best == NO_FIT) return;
++				p->countdown = 4;
++				return;
++			}
++			if (--p->countdown) return;
++		}
++		start_frame(p);
++	}
++	if ((int32_t)(now - p->next_symbol) < 0) return;
++	int v = (recent(p, p->next_symbol) - p->center) * 192 / p->span;
++	int8_t soft = (v > 127) ? 127 : (v < -127 ? -127 : v);
++	air_chunk_t c = { .nsyms = 1, .sync_at = -1, .soft = &soft };
++	m17_rx_chunk(&c, &p->frame);
++	p->next_symbol += SPS;
++	if (++p->symbols == 192) {
++		p->capturing = false;
++		p->tracking = p->frame.linked;
++		p->next_sync = p->last_sync + FRAME_TICKS;
++	}
++}
++
+ __attribute__((noipa))
+ bool m17_pcm_start(m17_pcm_t *p, uint32_t rate, uint16_t counts_per_khz, bool equalized)
+ {
++	(void)counts_per_khz;
+ 	memset(p, 0, sizeof(*p));
+-	if (rate != M17_PCM_RATE)
+-		return false;
++	p->best = NO_FIT;
+ 	p->equalized = equalized;
+-	return air_softmodem_rx_open(&p->modem, &m17_rx_profile, rate, equalized ? 0 : counts_per_khz,
+-				    m17_rx_chunk, &p->frame);
++	return rate == M17_PCM_RATE;
+ }
+ 
+ __attribute__((noipa))
+ void m17_pcm_feed(m17_pcm_t *p, int16_t *samples, uint16_t n, uint32_t first_us)
+ {
+-	if (!n || n > M17_PCM_HALF)
+-		return;
+-	if (p->samples) {
+-		int32_t delta = (int32_t)(first_us - p->next_us);
+-		if (delta < -2000 || delta > 2000)
+-			p->low_q8 = 0; // don't integrate across a discontinuity
++	if (!n || n > M17_PCM_HALF) return;
++	int32_t delta = (int32_t)(first_us - p->next_us);
++	if (!p->samples || delta < -2000 || delta > 2000) {
++		air_chunk_t gap = { .flags = AIR_CHUNK_GAP, .sync_at = -1 };
++		m17_rx_chunk(&gap, &p->frame);
++		p->low_q8 = 0;
++		p->capturing = p->tracking = false;
++		p->countdown = 0; p->best = NO_FIT;
++		memset(p->input, 0, sizeof(p->input));
++		memset(p->line, 0, sizeof(p->line));
+ 	}
+ 	p->next_us = first_us + 125u * n;
+ 	p->samples += n;
+-	for (uint16_t i = 0; i < n; i++) {
++	for (unsigned i = 0; i < n; i++) {
+ 		int32_t x = samples[i];
+ 		unsigned magnitude = x < 0 ? -x : x;
+-		if (magnitude > p->peak)
+-			p->peak = magnitude;
+-		if (!p->equalized)
+-			continue;
+-		// y = x + low, low[n] = 0.985 low[n-1] + 0.228 x[n] at 8 kHz.
+-		// Q8 state, Q10 coefficients. Clamp the integrator against large DC or noise.
+-		p->low_q8 += (x * 233) / 4 - (15 * p->low_q8) / 1024;
+-		if (p->low_q8 > INT16_MAX * 256) p->low_q8 = INT16_MAX * 256;
+-		if (p->low_q8 < INT16_MIN * 256) p->low_q8 = INT16_MIN * 256;
+-		samples[i] = (x + p->low_q8 / 256) / 2;
+-	}
+-	air_softmodem_rx(&p->modem, samples, n, first_us);
++		if (magnitude > p->peak) p->peak = magnitude;
++		if (p->equalized) {
++			p->low_q8 += x * 233 / 4 - 15 * p->low_q8 / 1024;
++			if (p->low_q8 > INT16_MAX*256) p->low_q8 = INT16_MAX*256;
++			if (p->low_q8 < INT16_MIN*256) p->low_q8 = INT16_MIN*256;
++			x = (x + p->low_q8 / 256) / 2;
++		}
++		unsigned at = p->input_at;
++		p->input[at] = (int16_t)(x / 16);
++		for (unsigned j = 0; j < 3; j++) {
++			int32_t acc = 0;
++			unsigned k = at;
++			for (unsigned t = 0; t < 17; t++) {
++				acc += taps[j][t] * p->input[k];
++				k = k ? k-1 : 16;
++			}
++			receive_tick(p, acc / 16384);
++		}
++		p->input_at = at == 16 ? 0 : at+1;
++	}
+ }
+ 
+ __attribute__((noipa))
+diff --git a/core/m17/m17_pcm.h b/core/m17/m17_pcm.h
+index d44816c7..0d52d6e9 100644
+--- a/core/m17/m17_pcm.h
++++ b/core/m17/m17_pcm.h
+@@ -6,7 +6,12 @@
+ 
+ enum { M17_PCM_RATE = 8000, M17_PCM_HALF = 256 };
+ typedef struct {
+-	air_softmodem_t modem;
++	int16_t input[17], line[128];
++	uint32_t ticks, candidate_at, next_sync, last_sync, next_symbol;
++	unsigned input_at, countdown, best, symbols;
++	int center, span, candidate_center, candidate_span;
++	uint8_t id, candidate_id;
++	bool capturing, tracking;
+ 	m17_rx_t frame;
+ 	uint32_t samples, peak, next_us;
+ 	int32_t low_q8;
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 119d2d99..3a0d5c73 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -616,6 +616,9 @@ void radio_req_ptt_local_test(bool down);
+ // radio_req_ptt(false)
+ void radio_req_ptt_host(bool down);
+ void radio_req_monitor(bool down);
++#if CONFIG_M17_RX_TEST
++bool radio_req_m17_listen(void);
++#endif
+ // The monitor key released after its hold function ran (keyassign.h): FM closes the squelch, DMR doesn't toggle
+ void radio_req_monitor_held_up(void);
+ void radio_req_power(int8_t dir);		// temporary change of power level, wraps
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index dc4598d1..777365b3 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -7705,6 +7705,7 @@ static void m17_rx_close(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	board.baseband->rx_stop();
+ 	sm->m17_rx_open = false;
++	sm->m17_rx_host = false;
+ 	m17_rx_report(sm, false);
+ 	bench_leave(sm, now_ms);
+ }
+@@ -7714,15 +7715,17 @@ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	enum { WINDOW_MS = 15000, SLICE_SAMPLES = 64, SLICES_PER_TICK = 2, TARGET_WORK_US = 6500 };
+ 	const hal_baseband_t *bb = board.baseband;
+ 	unsigned keys = m17_keys();
++	bool listen = sm->m17_rx_host ? keys == 0 : keys == M17_ARM;
+ 	if (keys == 0)
+ 		sm->m17_rx_wait_release = false;
+ 	if (sm->m17_rx_open &&
+-	    (keys != M17_ARM || !m17_vfo(sm) || (uint32_t)(now_ms - sm->m17_rx_start_ms) >= WINDOW_MS)) {
++	    (!listen || !m17_vfo(sm) || (uint32_t)(now_ms - sm->m17_rx_start_ms) >= WINDOW_MS)) {
+ 		m17_rx_close(sm, now_ms);
+ 		sm->m17_rx_wait_release = keys != 0;
++		return;
+ 	}
+ 	if (!sm->m17_rx_open) {
+-		if (sm->m17_rx_wait_release || keys != M17_ARM || !m17_vfo(sm) || sm->air_bench || bb == NULL ||
++		if (sm->m17_rx_wait_release || !listen || !m17_vfo(sm) || sm->air_bench || bb == NULL ||
+ 		    !bb->now_us || !bb->rx_stop || !air_softmodem_rx_fit(&m17_rx_profile, bb))
+ 			return;
+ 		sm->m17_rx_wait_release = true;
+@@ -7732,9 +7735,8 @@ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ 			return;
+ 		sm->m17_rx_work_us_max = 0;
+ 		sm->m17_rx_budget_hits = 0;
+-		// The board tap removes subaudio. Run only the corrected path for this bench image:
+-		// processing both copies at 8 kHz can starve the radio's other tasks.
+-		if (!m17_pcm_start(&m17_receiver, bb->rx_rate_hz, bb->rx_counts_per_khz, true) || !bb->rx_start()) {
++		// Measured modem samples have a flat low-frequency response at this tap.
++		if (!m17_pcm_start(&m17_receiver, bb->rx_rate_hz, bb->rx_counts_per_khz, false) || !bb->rx_start()) {
+ 			m17_rx_report(sm, false);
+ 			bench_leave(sm, now_ms);
+ 			return;
+@@ -9269,6 +9271,14 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ {
+ 	sm->led_now = now_ms;
+ #if CONFIG_M17_RX_TEST
++	if (req->type == RREQ_M17_LISTEN) {
++		if (!sm->m17_rx_open && !sm->air_bench && !m17_keys() && m17_vfo(sm)) {
++			sm->m17_rx_host = true;
++			m17_rx_tick(sm, now_ms);
++			sm->m17_rx_host = sm->m17_rx_open;
++		}
++		return;
++	}
+ 	if (req->type == RREQ_MONITOR && m17_vfo(sm))
+ 		return; // Physical SK1 owns the receive window; no speaker monitor here.
+ 	if (sm->m17_rx_open) {
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 55376b66..1c0ab5e6 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -201,6 +201,7 @@ typedef enum {
+ 	RREQ_NXDN_SET,		// radio_task.c: the pending NXDN settings were copied (radio_nxdn_set_settings); applied here
+ 	// New request types go above
+ 
++	RREQ_M17_LISTEN,	// start one receive-only USB diagnostic window
+ 	RREQ_COUNT		// KEEP LAST: sizes req_flags[] (radio_sm.c)
+ } radio_req_type_t;
+ 
+@@ -356,7 +357,7 @@ typedef struct {
+ 	uint16_t m17_offset;		// bytes accepted by the modem queue
+ #endif
+ #if CONFIG_M17_RX_TEST
+-	bool m17_rx_open;
++	bool m17_rx_open, m17_rx_host;
+ 	bool m17_rx_wait_release;
+ 	uint32_t m17_rx_start_ms;
+ 	uint32_t m17_rx_work_us_max, m17_rx_budget_hits;
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index e0c2e5f6..78708d62 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -663,6 +663,14 @@ void radio_req_ptt(bool down) { post(RREQ_PTT, down, pdMS_TO_TICKS(50)); }
+ void radio_req_ptt_local_test(bool down) { post(RREQ_PTT, down ? RADIO_PTT_LOCAL_TEST : 0, pdMS_TO_TICKS(50)); }
+ #endif
+ void radio_req_ptt_host(bool down) { post(RREQ_PTT, down ? 2 : 0, pdMS_TO_TICKS(50)); }
++#if CONFIG_M17_RX_TEST
++bool radio_req_m17_listen(void)
++{
++	const radio_req_t req = { .type = RREQ_M17_LISTEN };
++	return requests != NULL && send(&req, pdMS_TO_TICKS(50));
++}
++#endif
++
+ void radio_req_monitor(bool down) { post(RREQ_MONITOR, down, pdMS_TO_TICKS(50)); }
+ void radio_req_monitor_held_up(void) { post(RREQ_MONITOR, 2, pdMS_TO_TICKS(50)); }
+ void radio_req_power(int8_t dir) { post(RREQ_POWER, dir, 0); }
+diff --git a/docs/spec/debuglink.md b/docs/spec/debuglink.md
+index 14fcf69c..c3fccda4 100644
+--- a/docs/spec/debuglink.md
++++ b/docs/spec/debuglink.md
+@@ -1040,7 +1040,7 @@ The session keeps about 1.3 kB of records, from the RTOS heap while open: 18 chu
+ without. At 4800 symbols/s the records come at about 7 kB/s with soft values and 1.8 kB/s without; a 115200 baud host
+ link carries about 11 kB/s.
+ 
+-With the receive-only M17 test enabled, the AIR command accepts only STATUS and TAP_START/READ/STOP. A host tap takes over from the physical receive window and releases the modem on TAP_STOP. Provider sessions and transmit operations return refused (7).
++With the receive-only M17 test enabled, the AIR command accepts STATUS, TAP_START/READ/STOP, and M17_LISTEN (12, no arguments). M17_LISTEN queues a 15-second receive window on an idle simplex FM VFO. Poll m17_rx.active to confirm it opened. A physical side key or PTT closes a host window. A host tap takes over from the physical receive window and releases the modem on TAP_STOP. Provider sessions and transmit operations return refused (7).
+ 
+ The tap's gaps counts reads whose first sample was not where the previous read ended by the clock: samples the board
+ dropped because the host read too slowly. 16-bit samples at 8 kHz are 16 kB/s: on a 115200 baud host link use 8 bits.
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 98d4b2ff..d99f5d12 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -11970,6 +11970,16 @@ static void test_m17_rx(void)
+ 	CHECK(tap_enabled && tap_starts == 5);
+ 	rx_keys(3); // physical PTT makes the receive session close even without a queued request
+ 	CHECK(!tap_enabled && !hw.keyed && tap_stops == 4);
++	req(RREQ_M17_LISTEN, 0);
++	CHECK(!tap_enabled); // physical buttons are still held
++	rx_keys(0);
++	req(RREQ_M17_LISTEN, 0);
++	CHECK(tap_enabled && sm.m17_rx_host && !hw.keyed);
++	now += 15000u;
++	rx_keys(0);
++	CHECK(!tap_enabled && !sm.m17_rx_host);
++	rx_keys(0);
++	CHECK(!tap_enabled); // the USB request does not rearm itself
+ }
+ #endif
+ 
+diff --git a/tools/rfoundry_debug.py b/tools/rfoundry_debug.py
+index 8d8e5d59..a71d6504 100644
+--- a/tools/rfoundry_debug.py
++++ b/tools/rfoundry_debug.py
+@@ -2646,6 +2646,8 @@ def cmd_air(link, a):
+             print(f"{k}={v}")
+         if int(st.get("air.rx_span_us", "0")):      # what receive costs the radio's CPU (hal_air_t.rx_load)
+             print(f"air.rx_load_pct={100 * int(st['air.rx_work_us']) / int(st['air.rx_span_us']):.1f}")
++    elif a.op == "listen":
++        link.request(AIR, bytes([12]))
+     elif a.op == "tap":
+         if not a.out:
+             print("air tap: --out FILE.raw", file=sys.stderr)
+@@ -2993,7 +2995,7 @@ def main(argv=None):
+     p.add_argument("choice", nargs="?", help="one of the option's choices, e.g. V4A/V5")
+     sub.add_parser("support", help="the support info: build source, hardware, image hash (docs/spec/debuglink.md 3.29)")
+     p = sub.add_parser("air", help="the air interface on the bench (CONFIG_AIR_RAW builds; docs/spec/debuglink.md 3.28)")
+-    p.add_argument("op", choices=["status", "tap", "open", "rx", "tx", "restart", "abort", "close"])
++    p.add_argument("op", choices=["status", "tap", "listen", "open", "rx", "tx", "restart", "abort", "close"])
+     p.add_argument("--seconds", type=float, default=5.0, help="tap, rx: how long")
+     p.add_argument("--out", help="tap: raw samples; rx: one JSON chunk per line")
+     p.add_argument("--bits", type=int, choices=[8, 16], default=16, help="tap: sample width (8 halves the link load)")
+-- 
+2.53.0
+

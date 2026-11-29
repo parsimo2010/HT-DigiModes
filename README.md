@@ -4,7 +4,7 @@ A research lab to develop standalone M17 on a Baofeng DM-1701 and host-assisted 
 
 **Handheld transmit proved on air.** On 425.525 MHz the DM-1701 sent six M17 data frames to the LibreSDR. GNU Radio decoded all 96 expected bytes. The personalized RadioFoundry PTT build and tested Radioddity V02.03 CSV stock fallback are backed up privately. [Bench report and measurements](notes/dm1701-m17-first-rf.md).
 
-**Handheld receive in bring-up.** On the reverse link, the LibreSDR’s second receive channel decoded all six transmitted frames. The handheld’s simultaneous 8 kHz recording had zero gaps, but neither offline decoder path recovered a valid link. The next measurement is signal strength on the handheld’s normal FM receive path. [Receive evidence](notes/dm1701-m17-rx.md) · [Next-session handoff](notes/next-session.md) · [Development plan](docs/DEVELOPMENT_PLAN.md) · [Lab instructions](AGENTS.md).
+**M17 data has passed over the air in both directions on the DM-1701.** The handheld received all six LibreSDR frames and verified the 96 expected bytes on its own. In the other direction, GNU Radio decoded all six frames transmitted by the handheld. The two tests used separate firmware builds. Standalone Codec2 voice is in development. [Receive measurements](notes/dm1701-m17-rx.md) · [Handheld transmission](notes/dm1701-m17-first-rf.md) · [Current handoff](notes/next-session.md).
 
 ## Host-only quick start
 
