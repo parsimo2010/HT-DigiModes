@@ -1,0 +1,898 @@
+From d34a98ab544fbf9a23efb2f9f8e3975cfa99cd34 Mon Sep 17 00:00:00 2001
+From: HT DigiModes Lab <lab@localhost>
+Date: Sun, 29 Nov 2026 19:01:05 -0700
+Subject: [PATCH] Keep Quick Mode and DM-1701 settings available from first
+ boot
+
+Open the VFO directly in the selected mode and keep settings in a separate blank ring when the stock data still occupies the usual area. Keep the foreign codeplug journal protected. Fix M17 monitor release, shutdown, RSSI and forced VOX recovery and exercise the regressions on the host.
+---
+ boards/dm1701/board.mk          |  2 +-
+ boards/uv380_family/flash_uvf.c |  3 ++
+ core/radio/radio.h              |  1 +
+ core/radio/radio_sm.c           | 80 +++++++++++++++++++++++++++----
+ core/radio/radio_sm.h           |  5 +-
+ core/radio/radio_task.c         |  1 +
+ core/settings/settings.c        | 45 ++++++++++++++----
+ core/settings/settings.h        |  2 +
+ core/storage/storage.c          | 13 +++++-
+ core/ui/ui_app.c                | 21 ++++++---
+ core/ui/ui_menus.c              | 13 ++++--
+ core/ui/ui_screens.c            |  8 ++--
+ core/ui/ui_svc.h                |  4 +-
+ core/ui/ui_svc_radio.c          |  7 ++-
+ core/ui/ui_svc_stub.c           |  2 +-
+ hal/hal_flash.h                 |  4 ++
+ tests/host/radioCoreTest.c      | 67 ++++++++++++++++++++++++--
+ tests/host/settingsTest.c       | 83 +++++++++++++++++++++++++++++++++
+ tests/host/sim/ui_sim.c         |  5 +-
+ tests/host/uiFlowTest.c         |  6 +++
+ 20 files changed, 330 insertions(+), 42 deletions(-)
+
+diff --git a/boards/dm1701/board.mk b/boards/dm1701/board.mk
+index b37b0ce4..f60e06c5 100644
+--- a/boards/dm1701/board.mk
++++ b/boards/dm1701/board.mk
+@@ -15,4 +15,4 @@ BOARD_HAL_MODULES := hal_i2c
+ # RGB565 default. A screen has at most 16 colors (core/ui/gfx.h); with CONFIG_FONT_AA the edge grays compete for them
+ MCU_DEFS   += -DGFX_INDEXED=1 -DGFX_FB_BYTES=9600u -DGFX_MAX_ROWS=120u
+ # The lens hides the panel's last 8 rows (boards/uv380_family/display_uvf.c)
+-MCU_DEFS   += -DUVF_LCD_HIDDEN_ROWS=8
++MCU_DEFS   += -DUVF_LCD_HIDDEN_ROWS=8 -DUVF_M17_SETTINGS_FALLBACK=0xF40000u
+diff --git a/boards/uv380_family/flash_uvf.c b/boards/uv380_family/flash_uvf.c
+index d1cac265..f23f7ae5 100644
+--- a/boards/uv380_family/flash_uvf.c
++++ b/boards/uv380_family/flash_uvf.c
+@@ -13,6 +13,9 @@
+ static const hal_flash_map_t map = {
+ 	.settings_addr = 0x011000u,
+ 	.settings_size = 0x008000u,	// 8 sectors
++#if CONFIG_M17_VOICE && defined(UVF_M17_SETTINGS_FALLBACK)
++	.settings_fallback_addr = UVF_M17_SETTINGS_FALLBACK,	// above the native codeplug and staging
++#endif
+ 	.journal_addr = 0x019000u,	// 2 sectors
+ 	.openfw_eeprom = 0x000000u,
+ 	.openfw_flash = 0x020000u,
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index d14cf3e0..50ebccb5 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -637,6 +637,7 @@ void radio_req_tone(uint8_t which, subtone_t tone);	// which: RADIO_TONE_TX, RAD
+ // mode where the build or the board doesn't run that mode). Refused while transmitting, in hotspot mode, in a listen
+ // band, and for a mode the build, the board or the VFO doesn't have
+ void radio_req_mode(uint8_t mode);
++void radio_req_vfo_mode(uint8_t mode);	// open the VFO in this mode in one request, without copying a memory
+ #endif
+ #if CONFIG_P25
+ // The P25 settings (RAM only, radio_p25.h): copied now, in force from the radio task's next turn
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 8553cf1b..fe49e4e8 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -7631,7 +7631,8 @@ static unsigned m17_keys(void)
+ static bool m17_vfo(const radio_sm_t *sm)
+ {
+ #if CONFIG_M17_VOICE
+-	return sm->view.vfo && sm->view.ch.mode == RADIO_MODE_M17 && sm->view.scan == 0 && !sm->hotspot;
++	return sm->view.vfo && sm->view.ch.mode == RADIO_MODE_M17 && sm->view.scan == 0 && !sm->hotspot &&
++	       !sm->power_off_req;
+ #else
+ 	return sm->view.vfo && sm->view.ch.mode == RADIO_MODE_FM && sm->view.ch.tx_hz == sm->view.ch.rx_hz &&
+ 	       sm->view.scan == 0 && !sm->hotspot;
+@@ -7834,6 +7835,14 @@ static void voice_tx_event(const air_event_t *event, void *ctx)
+ 
+ static void voice_tx_close(radio_sm_t *sm, uint32_t now_ms)
+ {
++#if CONFIG_VOX
++	if (sm->vox_keyed) {
++		sm->view.vox_keyed = sm->vox_keyed = false;
++		sm->m17_vox_wait_quiet = true;	// a fault/timeout must not immediately rekey on the same sound
++		sm->vox_count = 0;
++		sm->vox_quiet_ms = 0;
++	}
++#endif
+ 	if (sm->m17_voice_open) {
+ 		board.air->tx_abort();
+ 		bench_unkey(sm);
+@@ -7891,7 +7900,11 @@ static void voice_tx_tick(radio_sm_t *sm, uint32_t now_ms)
+ 		voice_tx_close(sm, now_ms);
+ 		return;
+ 	}
+-	if (!sm->m17_data_tx && !sm->vox_keyed && !(keys & M17_PTT) && !sm->m17_voice_finishing) {
++	bool vox = false;
++#if CONFIG_VOX
++	vox = sm->vox_keyed;
++#endif
++	if (!sm->m17_data_tx && !vox && !(keys & M17_PTT) && !sm->m17_voice_finishing) {
+ 		sm->m17_voice_finishing = true;
+ 		sm->m17_voice_release_ms = now_ms;
+ 	}
+@@ -9220,7 +9233,30 @@ static bool mode_allowed(const radio_sm_t *sm, int32_t mode)
+ 
+ static void mode_request(radio_sm_t *sm, const radio_req_t *req, bool busy, uint32_t now_ms)
+ {
+-	if (busy || !mode_allowed(sm, req->arg)) {
++	if (busy) {
++		return;
++	}
++	if (CONFIG_M17_VOICE && req->arg2 != 0 && !sm->view.vfo && VFO_AVAILABLE) {
++		// Keep an already configured VFO. On first use, seed only its frequency, not a memory's power, split,
++		// tones or DMR fields. Never turn a receive-only memory frequency into a new simplex TX frequency.
++		const channel_t *ch = &sm->view.ch;
++		uint32_t hz = sm->vfo_ch.rx_hz;
++		if (!sm->vfo_seeded) {
++			hz = !ch->rx_only && board_in_band(ch->tx_hz, true) && board_in_band(ch->rx_hz, true) ?
++				ch->rx_hz : vfo_default_hz();
++		}
++		bool allowed = req->arg == RADIO_MODE_FM ? CONFIG_VFO_FM : !radio_listen_band(hz) &&
++			(req->arg == RADIO_MODE_M17 || (req->arg == RADIO_MODE_DMR && CONFIG_VFO_DMR) ||
++			 (req->arg == RADIO_MODE_NXDN && nxdn_ok()) || (req->arg == RADIO_MODE_P25 && p25_ok()));
++		if (!allowed)
++			return;
++		if (!sm->vfo_seeded)
++			vfo_set_hz(sm, hz);
++		sm->vfo_ch.mode = (uint8_t)req->arg;
++		enter_vfo(sm, now_ms);
++		return;
++	}
++	if (!mode_allowed(sm, req->arg)) {
+ 		return;
+ 	}
+ 	sm->view.ch.mode = (uint8_t)req->arg;
+@@ -9416,17 +9452,21 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ #if CONFIG_M17_VOICE
+ 	if (req->type == RREQ_PTT && sm->view.ch.mode == RADIO_MODE_M17 && req->arg != 0) {
+ 		if (req->arg == RADIO_PTT_LOCAL_TEST) {
++#if CONFIG_VOX
+ 			if (sm->m17_voice_open && sm->vox_keyed && (m17_keys() & M17_PTT) && !sm->m17_voice_finishing) {
+ 				// PTT takes over a voice-activated over without interrupting its stream.
+ 				sm->view.vox_keyed = sm->vox_keyed = false;
+ 				changed(sm);
+-			} else {
++			} else
++#endif
+ 				voice_start(sm, false, now_ms);
+-			}
+ 		}
+ 		return;
+ 	}
+ 	if (sm->m17_voice_open) {
++		// SK1 may be released during a diagnostic or a voice over. Do not leave RX filtering bypassed.
++		if (req->type == RREQ_MONITOR)
++			monitor_request(sm, req, now_ms);
+ 		if (req->type != RREQ_POWER_OFF)
+ 			return;
+ 		voice_tx_close(sm, now_ms);
+@@ -9496,7 +9536,8 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ #if CONFIG_SCAN && CONFIG_DUAL_WATCH
+ 	// The selected channel goes into a VFO the other channel isn't on: the one last used, else the other one. Chosen
+ 	// while the pair is known, used once the stop has the receiver back on the selected channel
+-	bool to_vfo = req->type == RREQ_VFO_COPY || req->type == RREQ_VFO_SET || (req->type == RREQ_VFO && req->arg != 0);
++	bool to_vfo = req->type == RREQ_VFO_COPY || req->type == RREQ_VFO_SET || (req->type == RREQ_VFO && req->arg != 0) ||
++		(CONFIG_M17_VOICE && req->type == RREQ_MODE && req->arg2 != 0);
+ 	int vfo_pick = -1;
+ 	if (to_vfo && dual_running(sm) && !sm->dual[sm->dual_sel].vfo) {
+ 		const radio_dual_ref_t *o = &sm->dual[!sm->dual_sel];
+@@ -9945,14 +9986,26 @@ static bool vox_enabled(const radio_sm_t *sm)
+ static void vox_poll(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	if (!sm->vox_keyed) {
+-		if (sm->ptt || !vox_enabled(sm)) {
++		bool enabled = vox_enabled(sm);
++#if CONFIG_M17_VOICE
++		if (!enabled || sm->view.ch.mode != RADIO_MODE_M17)
++			sm->m17_vox_wait_quiet = false;
++#endif
++		if (sm->ptt || !enabled) {
+ 			sm->vox_count = 0;
+ 			return;
+ 		}
+ 		bool rx_audio = sm->view.state == RS_RX || sm->view.monitor ||
+ 			(sm->view.last_rx_ms != 0 && now_ms - sm->view.last_rx_ms < RADIO_VOX_RX_GUARD_MS);
+ 		uint8_t level = board.power->mic_level();
+-		if (rx_audio || level < 100u - 8u * sm->set.vox_level) {
++		bool quiet = level < 100u - 8u * sm->set.vox_level;
++		bool wait_quiet = false;
++#if CONFIG_M17_VOICE
++		if (quiet)
++			sm->m17_vox_wait_quiet = false;
++		wait_quiet = sm->m17_vox_wait_quiet;
++#endif
++		if (rx_audio || quiet || wait_quiet) {
+ 			sm->vox_count = 0;
+ 			return;
+ 		}
+@@ -10065,6 +10118,17 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ 	if (sm->m17_rx_open || sm->m17_voice_open) {
+ 		follow_volume(sm);
+ 		battery_poll(sm, now_ms);
++		if (sm->m17_rx_open) {
++			// The board's RF level read does not use the modem's PCM tap.
++			board.radio->status(&st);
++			sm->view.rssi_dbm = st.rssi_dbm;
++			sm->view.noise = st.noise;
++			int drift = st.rssi_dbm - sm->rssi_published;
++			if (drift >= RADIO_RSSI_DEADBAND_DB || drift <= -RADIO_RSSI_DEADBAND_DB) {
++				sm->rssi_published = st.rssi_dbm;
++				changed(sm);
++			}
++		}
+ #if CONFIG_BEEP
+ 		beep_poll(sm, sm->m17_voice_open || m17_voice_rx_active(), now_ms);
+ #endif
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 9eff2638..4bc0cf71 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -170,7 +170,7 @@ typedef enum {
+ 	RREQ_RELOAD,		// the settings' preferences changed: read them again (codeplug changes are noticed alone)
+ 	RREQ_DMR_TS,		// DMR: arg = timeslot 1 / 2 (temporary)
+ 	RREQ_DMR_CC,		// DMR: arg = color code 0..15 (temporary)
+-	RREQ_MODE,		// arg = radio_mode_t (temporary FM <-> DMR on a channel)
++	RREQ_MODE,		// arg = radio_mode_t; arg2 = open the VFO instead of temporarily changing a memory
+ 	RREQ_DMR_HEAR_ALL,	// DMR: arg = 1 latch hear all, 0 off
+ 	RREQ_DMR_FOCUS,		// DMR: arg = ID (bits 23:0) | private (bit 24) of the focused row, 0 = none
+ 	RREQ_HS_CWID,		// hotspot: key the CW ID left by radio_hs_ops.cw_id (radio_hotspot.h)
+@@ -359,6 +359,9 @@ typedef struct {
+ #if CONFIG_M17_RX_TEST
+ #if CONFIG_M17_VOICE
+ 	bool m17_voice_open, m17_data_tx, m17_voice_armed, m17_voice_done, m17_voice_finishing;
++#if CONFIG_VOX
++	bool m17_vox_wait_quiet;
++#endif
+ 	uint32_t m17_voice_release_ms;
+ #endif
+ 	bool m17_rx_open, m17_rx_host;
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index a0eb1662..29d82941 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -718,6 +718,7 @@ static void post_pair(uint8_t type, int32_t arg, uint32_t arg2, TickType_t wait)
+ 
+ #if CONFIG_DMR || CONFIG_P25 || CONFIG_NXDN
+ void radio_req_mode(uint8_t mode) { post(RREQ_MODE, mode, 0); }
++void radio_req_vfo_mode(uint8_t mode) { post_pair(RREQ_MODE, mode, 1, 0); }
+ #endif
+ #if CONFIG_P25
+ void radio_req_p25_settings(const radio_p25_settings_t *s)
+diff --git a/core/settings/settings.c b/core/settings/settings.c
+index ad76446d..7aaa0f08 100644
+--- a/core/settings/settings.c
++++ b/core/settings/settings.c
+@@ -39,6 +39,7 @@ static uint32_t changed_ms;
+ static settings_stats_t stats;
+ static bool inited;			// live holds the defaults or a loaded record
+ static uint16_t sectors;		// ring length
++static uint32_t ring_addr;		// normal ring or its settings-only fallback
+ 
+ void settings_defaults(settings_t *s)
+ {
+@@ -104,24 +105,26 @@ static uint32_t get32(const uint8_t *p)
+ 
+ static uint32_t slot_addr(uint16_t sector, uint16_t slot)
+ {
+-	return storage_map()->settings_addr + (uint32_t)sector * STORAGE_SECTOR + (uint32_t)slot * SLOT_SIZE;
++	return ring_addr + (uint32_t)sector * STORAGE_SECTOR + (uint32_t)slot * SLOT_SIZE;
+ }
+ 
+-typedef enum { SLOT_FREE, SLOT_VALID, SLOT_BAD } slot_state_t;
++typedef enum { SLOT_FREE, SLOT_VALID, SLOT_TORN, SLOT_OTHER, SLOT_UNREADABLE } slot_state_t;
+ 
+ // Read a slot; for a valid one, its sequence number and payload (r holds the whole slot)
+ static slot_state_t read_slot(uint16_t sector, uint16_t slot, uint8_t *r)
+ {
+ 	if (!board.flash->read(slot_addr(sector, slot), r, SLOT_SIZE)) {
+-		return SLOT_BAD;
++		return SLOT_UNREADABLE;
+ 	}
+ 	switch (storage_slot_check(r)) {
+ 	case STORAGE_SLOT_FREE:
+ 		return SLOT_FREE;
+ 	case STORAGE_SLOT_VALID:
+ 		return SLOT_VALID;
++	case STORAGE_SLOT_TORN:
++		return SLOT_TORN;
+ 	default:
+-		return SLOT_BAD;
++		return SLOT_OTHER;
+ 	}
+ }
+ 
+@@ -149,26 +152,34 @@ settings_load_t settings_init(void)
+ 	inited = true;
+ 	have_newest = false;
+ 	valid_mask = 0;
+-	have_flash = storage_ready() && m != NULL && m->settings_size >= 2u * STORAGE_SECTOR;
++	dirty = false;
++	bool foreign = storage_region() == STORAGE_REGION_FOREIGN;
++	bool fallback = foreign && m != NULL && m->settings_fallback_addr != 0 &&
++		m->settings_fallback_addr % STORAGE_SECTOR == 0 && m->settings_fallback_addr < board.flash->size &&
++		m->settings_size <= board.flash->size - m->settings_fallback_addr;
++	have_flash = m != NULL && m->settings_size >= 2u * STORAGE_SECTOR && (storage_ready() || fallback);
+ 	if (!have_flash) {
+ 		saved = live;
+-		stats.load = storage_region() == STORAGE_REGION_FOREIGN ? SETTINGS_FOREIGN : SETTINGS_RAM;
++		stats.load = foreign ? SETTINGS_FOREIGN : SETTINGS_RAM;
+ 		return (settings_load_t)stats.load;
+ 	}
++	ring_addr = fallback ? m->settings_fallback_addr : m->settings_addr;
+ 	sectors = (uint16_t)(m->settings_size / STORAGE_SECTOR);
+ 	if (sectors > SECTORS_MAX) {
+ 		sectors = SECTORS_MAX;	// the masks' width; a larger area leaves the rest unused
+ 	}
+ 	// First pass: the newest record of any page (where the next save follows) and the newest page 0 (the set)
+-	bool have0 = false;
++	bool have0 = false, other = false, unreadable = false;
+ 	uint32_t seq0 = 0, seq_any = 0;
+ 	uint16_t sec0 = 0, sl0 = 0;
+ 	storage_lock();
+ 	for (uint16_t sec = 0; sec < sectors; sec++) {
+ 		for (uint16_t sl = 0; sl < SLOTS; sl++) {
+ 			slot_state_t st = read_slot(sec, sl, r);
+-			if (st == SLOT_BAD) {
++			if (st != SLOT_FREE && st != SLOT_VALID) {
+ 				stats.skipped++;
++				other |= st == SLOT_OTHER;
++				unreadable |= st == SLOT_UNREADABLE;
+ 				continue;
+ 			}
+ 			if (st != SLOT_VALID) {
+@@ -189,6 +200,15 @@ settings_load_t settings_init(void)
+ 			}
+ 		}
+ 	}
++	// Use only a blank/ours fallback. Junk beside our own valid record can be a torn ring erase.
++	// Do not claim, inspect as a journal, or write to the original foreign area.
++	if (fallback && (unreadable || (other && !have_newest))) {
++		storage_unlock();
++		have_flash = false;
++		saved = live;
++		stats.load = SETTINGS_FOREIGN;
++		return SETTINGS_FOREIGN;
++	}
+ 	stats.load = SETTINGS_DEFAULTS;
+ 	stats.seq = seq0;
+ 	next_seq = seq_any + 1u;
+@@ -449,6 +469,7 @@ static void attach(uint32_t now_ms)
+ 	}
+ 	storage_quick_lock();
+ 	ensure();
++	ring_addr = m->settings_addr;	// move the live settings back to the primary ring after an explicit claim
+ 	sectors = (uint16_t)(m->settings_size / STORAGE_SECTOR);
+ 	if (sectors > SECTORS_MAX) {
+ 		sectors = SECTORS_MAX;
+@@ -478,6 +499,14 @@ void settings_poll(uint32_t now_ms)
+ 	}
+ }
+ 
++bool settings_can_save(void)
++{
++	storage_quick_lock();
++	bool available = have_flash;
++	storage_quick_unlock();
++	return available;
++}
++
+ bool settings_flush(void)
+ {
+ 	return save_now() && !dirty;
+diff --git a/core/settings/settings.h b/core/settings/settings.h
+index d06193f0..e05081e2 100644
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -518,6 +518,8 @@ void settings_end(uint32_t now_ms);
+ 
+ // Save once the changes have rested SETTINGS_SAVE_DELAY_MS (call it every 100 ms or so)
+ void settings_poll(uint32_t now_ms);
++// A usable settings ring is attached (independent of whether the codeplug journal is usable).
++bool settings_can_save(void);
+ // Save now if anything changed; true when nothing is left unsaved
+ bool settings_flush(void);
+ 
+diff --git a/core/storage/storage.c b/core/storage/storage.c
+index 5956f515..734cb83a 100644
+--- a/core/storage/storage.c
++++ b/core/storage/storage.c
+@@ -80,6 +80,7 @@ uint32_t storage_staging_size(void)
+ 	}
+ 	uint32_t a = m->staging_addr, n = m->staging_size;
+ 	bool clear = !overlaps(a, n, m->settings_addr, m->settings_size) && !overlaps(a, n, m->journal_addr, 2u * STORAGE_SECTOR) &&
++		     (m->settings_fallback_addr == 0 || !overlaps(a, n, m->settings_fallback_addr, m->settings_size)) &&
+ 		     !overlaps(a, n, m->openfw_eeprom, 0x10000u) && !overlaps(a, n, m->openfw_flash, m->openfw_end - m->openfw_flash) &&
+ 		     !overlaps(a, n, m->native_addr, m->native_size) && !overlaps(a, n, m->calibration_addr, m->calibration_size);
+ 	return clear ? n - n % STORAGE_SECTOR : 0;
+@@ -157,7 +158,9 @@ static bool target_ok(const hal_flash_map_t *m, uint32_t target)
+ 	uint32_t j = m->journal_addr;
+ 
+ 	return (target % STORAGE_SECTOR) == 0 && target < board.flash->size && target + STORAGE_SECTOR > target &&
+-	       !(target + STORAGE_SECTOR > j && target < j + 2u * STORAGE_SECTOR);
++	       !overlaps(target, STORAGE_SECTOR, j, 2u * STORAGE_SECTOR) &&
++	       (m->settings_fallback_addr == 0 ||
++		!overlaps(target, STORAGE_SECTOR, m->settings_fallback_addr, m->settings_size));
+ }
+ 
+ // A patch header in J0 (h: its first P_DATA bytes): the bytes of J0 it uses, 0 if it isn't one or is torn
+@@ -335,6 +338,7 @@ static storage_region_t scan_region(const hal_flash_map_t *m)
+ {
+ 	uint8_t *r = region_slot;
+ 	bool ours = false;			// one valid record of ours somewhere
++	uint32_t errors = stats.errors;
+ 	uint16_t other = 0;
+ 
+ 	for (uint32_t a = m->settings_addr; a + STORAGE_SLOT_SIZE <= m->settings_addr + m->settings_size;
+@@ -347,7 +351,9 @@ static storage_region_t scan_region(const hal_flash_map_t *m)
+ 	uint8_t h[P_DATA];
+ 	bool j0_blank = blank(m->journal_addr, STORAGE_SECTOR);
+ 	if (!j0_blank) {
+-		bool hdr = rd(m->journal_addr, h, sizeof(h)) && get32(&h[0]) == J_MAGIC;
++		if (!rd(m->journal_addr, h, sizeof(h)))
++			return STORAGE_REGION_NONE;
++		bool hdr = get32(&h[0]) == J_MAGIC;
+ 		bool valid = hdr && get32(&h[12]) == storage_crc32(0, h, 12);
+ 		uint32_t used = J_HDR_LEN + 1u;
+ 		if (!hdr && get32(&h[0]) == P_MAGIC) {
+@@ -367,6 +373,8 @@ static storage_region_t scan_region(const hal_flash_map_t *m)
+ 	if (j0_blank && !blank(m->journal_addr + STORAGE_SECTOR, STORAGE_SECTOR)) {
+ 		other++;
+ 	}
++	if (stats.errors != errors)
++		return STORAGE_REGION_NONE;	// incomplete scan: neither claim nor replay anything
+ 	stats.foreign_slots = other;
+ 	if (other != 0 && !ours) {
+ 		return STORAGE_REGION_FOREIGN;
+@@ -390,6 +398,7 @@ bool storage_init(void)
+ 	}
+ 	ready = true;
+ 	storage_lock();
++	stats.foreign_slots = 0;
+ 	region = scan_region(m);
+ 	if (region == STORAGE_REGION_OURS) {
+ 		replay();
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index bb2793d3..ede569e1 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -17,6 +17,9 @@
+ #include "ui_app.h"
+ #include "ui_nav.h"
+ #include "ui_svc.h"
++#if CONFIG_M17_VOICE
++#include "settings/settings.h"
++#endif
+ #include "ui_svc_aprs.h"
+ #include "ui_screens.h"		// ui_layout_init: a line of Chinese needs a taller font
+ #include "fmt.h"
+@@ -963,6 +966,12 @@ static int digit_of(const input_event_t *ev)
+ bool ui_try_save_channel(void)
+ {
+ 	if (view->vfo) {
++#if CONFIG_M17_VOICE
++		if (!settings_can_save()) {
++			ui_toast(TR(M17_SETTINGS_RAM_ONLY, "Changes won't survive power off"));
++			return false;
++		}
++#endif
+ 		ui_toast(TR(CHAN_TOAST_VFO_SAVES_ITSELF, "VFO settings save automatically"));
+ 	} else if (view->hotspot) {
+ 		ui_toast(TR(CHAN_TOAST_STOP_HOTSPOT_TO_SAVE, "Stop hotspot to save"));
+@@ -1504,11 +1513,11 @@ static void quick_activate(int tile)
+ 		// host simulator)
+ 		uint32_t feat = ui_svc_features();
+ 		bool p25 = (feat & UI_FEAT_P25) != 0, nxdn = (feat & UI_FEAT_NXDN) != 0;
+-		uint8_t to = view->ch.mode == RADIO_MODE_FM ? RADIO_MODE_DMR :
+-			view->ch.mode == RADIO_MODE_DMR && p25 ? RADIO_MODE_P25 :
+-			(view->ch.mode == RADIO_MODE_DMR || view->ch.mode == RADIO_MODE_P25) && nxdn ? RADIO_MODE_NXDN :
+-			CONFIG_M17_VOICE && view->ch.mode != RADIO_MODE_M17 && !view->am && !view->bcast ? RADIO_MODE_M17 :
+-			RADIO_MODE_FM;
++		uint8_t from = view->ch.mode;
++		uint8_t to = from == RADIO_MODE_FM && CONFIG_VFO_DMR ? RADIO_MODE_DMR :
++			(from == RADIO_MODE_FM || from == RADIO_MODE_DMR) && p25 ? RADIO_MODE_P25 :
++			(from == RADIO_MODE_FM || from == RADIO_MODE_DMR || from == RADIO_MODE_P25) && nxdn ? RADIO_MODE_NXDN :
++			CONFIG_M17_VOICE && from != RADIO_MODE_M17 ? RADIO_MODE_M17 : RADIO_MODE_FM;
+ 		static char msg[12];	// the toast keeps the pointer
+ 		sbuf_t b;
+ 		if (to != RADIO_MODE_FM && (view->am || view->bcast)) {
+@@ -1516,7 +1525,7 @@ static void quick_activate(int tile)
+ 				TR(QUICK_WHY_FM_ONLY_BROADCAST, "FM only in the broadcast band"));
+ 			break;
+ 		}
+-		if (!ui_svc_mode(to)) {
++		if (!ui_svc_mode_set(to, CONFIG_M17_VOICE)) {
+ 			quick_unavailable(kind);
+ 			break;
+ 		}
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 8d26a0fe..43ced43f 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -2411,6 +2411,13 @@ void ui_m17_address_open(bool destination)
+ 	text_open(m17_text, M17_CALL_MAX, SCR_M17_ADDR);
+ }
+ 
++static void m17_settings_end(void)
++{
++	settings_end(ui_st.now_ms);
++	if (!settings_can_save())
++		ui_toast(TR(M17_SETUP_RAM_ONLY, "Changes won't survive power off"));
++}
++
+ static bool m17_address_keep(void)
+ {
+ 	uint8_t addr[M17_ADDR_BYTES] = { 0 };
+@@ -2420,7 +2427,7 @@ static bool m17_address_keep(void)
+ 	}
+ 	settings_t *st = settings_begin();
+ 	memcpy(m17_is_destination ? st->m17.dest : st->m17.source, addr, sizeof addr);
+-	settings_end(ui_st.now_ms);
++	m17_settings_end();
+ 	return true;
+ }
+ 
+@@ -2469,7 +2476,7 @@ static void m17_setup_select(uint16_t i, bool hold)
+ 	} else {
+ 		settings_t *st = settings_begin();
+ 		st->m17.rx_check = !st->m17.rx_check;
+-		settings_end(ui_st.now_ms);
++		m17_settings_end();
+ 	}
+ 	ui_dirty();
+ }
+@@ -2483,7 +2490,7 @@ static bool m17_setup_key(const input_event_t *ev)
+ 	if (ev->action == ACT_SELECT && ev->gesture == GESTURE_PRESS) {
+ 		settings_t *st = settings_begin();
+ 		st->m17.can = m17_can_pending;
+-		settings_end(ui_st.now_ms);
++		m17_settings_end();
+ 		m17_can_edit = false;
+ 	} else if (ev->action == ACT_BACK && ev->gesture == GESTURE_PRESS) {
+ 		m17_can_edit = false;
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 9d9abfc4..ebd62899 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -3674,7 +3674,7 @@ uint8_t ui_quick_kind(int pos, const radio_view_t *v)
+ 	};
+ 	if (pos < 0 || pos >= UI_QUICK_TILES)
+ 		return QT_POWER;
+-	if (!v->vfo && pos == 3)
++	if (!CONFIG_M17_VOICE && !v->vfo && pos == 3)
+ 		return QT_TO_VFO;	// a channel's tile 4 copies it to the VFO; the VFO's stays Mode
+ 	if (v->ch.mode == RADIO_MODE_M17 && pos == 1)
+ 		return QT_M17_SETUP;
+@@ -3769,9 +3769,9 @@ bool ui_quick_tile(int tile, const radio_view_t *v, const ui_state_t *s, char *l
+ 	}
+ 	case QT_MODE:
+ 		sb_str(&b, mode_word(v));	// what it is, as every other tile
+-		// Only in the VFO (a channel's tile 4 is QT_TO_VFO), in a build with both VFO kinds; it keeps the mode like
+-		// its other settings
+-		return feat(UI_FEAT_MODE) && v->vfo && CONFIG_VFO_FM && CONFIG_VFO_DMR;
++		// The M17 build offers the same VFO mode control from a memory channel.
++		return CONFIG_M17_VOICE ? CONFIG_VFO_FM :
++			feat(UI_FEAT_MODE) && v->vfo && CONFIG_VFO_FM && CONFIG_VFO_DMR;
+ 	case QT_TO_VFO:
+ 		sb_str(&b, TR(QUICK_VALUE_COPY, "Copy"));
+ 		return CONFIG_VFO_FM || CONFIG_VFO_DMR;	// a channel the VFO can't hold is refused on the press, with the reason
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 89622fb0..332e1678 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -81,7 +81,9 @@ bool ui_svc_dmr_timeslot(uint8_t ts);
+ bool ui_svc_dmr_color_code(uint8_t cc);
+ // The VFO's SFR role (CONFIG_SFR, sfr.md 4): a as a channel's SFR byte A; false: not in this build
+ bool ui_svc_vfo_sfr(uint8_t a);
+-bool ui_svc_mode(uint8_t mode);			// radio_mode_t: the VFO's mode (a channel's goes through Copy to VFO)
++// From Quick Mode, the M17 build opens the VFO without copying channel settings.
++bool ui_svc_mode_set(uint8_t mode, bool use_vfo);
++static inline bool ui_svc_mode(uint8_t mode) { return ui_svc_mode_set(mode, false); }
+ // A channel mode's name as the screens show it (radio_mode_t). A name, never translated
+ static inline const char *ui_mode_name(uint8_t mode)
+ {
+diff --git a/core/ui/ui_svc_radio.c b/core/ui/ui_svc_radio.c
+index 2af228aa..41ccfa61 100644
+--- a/core/ui/ui_svc_radio.c
++++ b/core/ui/ui_svc_radio.c
+@@ -163,13 +163,16 @@ bool ui_svc_vfo_sfr(uint8_t a)
+ }
+ 
+ #if CONFIG_FM
+-bool ui_svc_mode(uint8_t mode)
++bool ui_svc_mode_set(uint8_t mode, bool use_vfo)
+ {
+ 	if (mode != RADIO_MODE_FM && mode != RADIO_MODE_DMR && !(mode == RADIO_MODE_P25 && CONFIG_P25) &&
+ 	    !(mode == RADIO_MODE_NXDN && CONFIG_NXDN) && !(mode == RADIO_MODE_M17 && CONFIG_M17_VOICE)) {
+ 		return false;
+ 	}
+-	radio_req_mode(mode);
++	if (use_vfo)
++		radio_req_vfo_mode(mode);
++	else
++		radio_req_mode(mode);
+ 	return true;
+ }
+ #endif
+diff --git a/core/ui/ui_svc_stub.c b/core/ui/ui_svc_stub.c
+index d1619f65..979dfe01 100644
+--- a/core/ui/ui_svc_stub.c
++++ b/core/ui/ui_svc_stub.c
+@@ -32,7 +32,7 @@ WEAK void ui_svc_focus_target(uint32_t id, bool private_call) { (void)id; (void)
+ WEAK bool ui_svc_dmr_timeslot(uint8_t ts) { (void)ts; return false; }
+ WEAK bool ui_svc_dmr_color_code(uint8_t cc) { (void)cc; return false; }
+ WEAK bool ui_svc_vfo_sfr(uint8_t a) { (void)a; return false; }
+-WEAK bool ui_svc_mode(uint8_t mode) { (void)mode; return false; }
++WEAK bool ui_svc_mode_set(uint8_t mode, bool use_vfo) { (void)mode; (void)use_vfo; return false; }
+ WEAK uint8_t ui_svc_vfo_copy(const radio_view_t *v) { (void)v; return VFO_COPY_NO_VFO; }
+ WEAK bool ui_svc_hear_all(bool on) { (void)on; return false; }
+ WEAK bool ui_svc_privacy(bool on) { (void)on; return false; }
+diff --git a/hal/hal_flash.h b/hal/hal_flash.h
+index bf07c593..99a7a54e 100644
+--- a/hal/hal_flash.h
++++ b/hal/hal_flash.h
+@@ -14,6 +14,9 @@ typedef struct {
+ 	// The settings store (core/settings): a ring of at least 2 erase units, written record by record
+ 	uint32_t settings_addr;
+ 	uint32_t settings_size;
++	// Optional settings-only ring of the same size, used when the original area holds foreign data.
++	// It must be outside all other mapped areas. Zero means none.
++	uint32_t settings_fallback_addr;
+ 	// The sector journal (core/storage): 2 erase units, a copy of the sector being rewritten and its header, so a
+ 	// power cut during a codeplug sector rewrite can be finished at the next boot
+ 	uint32_t journal_addr;
+@@ -48,6 +51,7 @@ static inline uint32_t hal_flash_map_end(const hal_flash_map_t *m, uint32_t eras
+ 	}
+ 	const uint32_t ends[] = {
+ 		m->settings_size != 0u ? m->settings_addr + m->settings_size : 0u,
++		m->settings_fallback_addr != 0u ? m->settings_fallback_addr + m->settings_size : 0u,
+ 		m->journal_addr + 2u * erase_size,
+ 		m->openfw_eeprom + 0x10000u,
+ 		m->openfw_end,
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 28d48c0f..f94e1c09 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -4277,6 +4277,11 @@ void radio_req_dmr_timeslot(uint8_t ts) { req(RREQ_DMR_TS, ts); }
+ void radio_req_dmr_color_code(uint8_t cc) { req(RREQ_DMR_CC, cc); }
+ void radio_req_vfo_sfr(uint8_t a) { req(RREQ_VFO_SFR, a); }
+ void radio_req_mode(uint8_t mode) { req(RREQ_MODE, mode); }
++void radio_req_vfo_mode(uint8_t mode)
++{
++	radio_req_t r = { RREQ_MODE, mode, 1 };
++	radio_sm_request(&sm, &r, now);
++}
+ #if CONFIG_P25
+ // As radio_task.c: the settings copied in, then the request
+ void radio_req_p25_settings(const radio_p25_settings_t *s) { radio_p25_set_settings(s); req(RREQ_P25_SET, 0); }
+@@ -11942,9 +11947,18 @@ static void test_m17_menu_radio(void)
+ 	setup_codeplug();
+ 	start();
+ 	req(RREQ_MODE, RADIO_MODE_M17);
+-	CHECK(sm.view.ch.mode != RADIO_MODE_M17);	// codeplug memories are not writable as M17
+-	req(RREQ_VFO, 1);
+-	req(RREQ_MODE, RADIO_MODE_FM);
++	CHECK(sm.view.ch.mode != RADIO_MODE_M17);	// legacy mode requests never change a codeplug memory to M17
++	uint16_t fm_memory = sm.view.channel_number;
++	uint32_t vfo_rx = sm.vfo_seeded ? sm.vfo_ch.rx_hz : sm.view.ch.rx_hz;
++	CHECK(!sm.view.vfo && sm.view.ch.mode == RADIO_MODE_FM);
++	CHECK(ui_svc_mode_set(RADIO_MODE_DMR, true));
++	CHECK(sm.view.vfo && sm.view.ch.mode == RADIO_MODE_DMR && sm.view.ch.rx_hz == vfo_rx);
++	req(RREQ_VFO_TX, vfo_rx + 5000u);
++	req(RREQ_VFO, 0);
++	CHECK(!sm.view.vfo && sm.view.channel_number == fm_memory && sm.view.ch.mode == RADIO_MODE_FM);
++	CHECK(ui_svc_mode_set(RADIO_MODE_FM, true));
++	CHECK(sm.view.vfo && sm.view.ch.tx_hz == vfo_rx + 5000u);	// don't overwrite a configured VFO
++
+ 	CHECK(sm.view.vfo && sm.view.ch.mode == RADIO_MODE_FM);
+ 	rx_keys(0);
+ 	CHECK(!tap_enabled);
+@@ -11970,6 +11984,9 @@ static void test_m17_menu_radio(void)
+ 	m17_voice_flip = true;
+ 	rx_keys(0);
+ 	CHECK(sm.view.state == RS_RX);
++	rx_signal(21, true);
++	poll_for(RADIO_POLL_MS);
++	CHECK(sm.view.rssi_dbm == -80 && sm.view.noise == 21 && tap_enabled);
+ 	unsigned tap_before = tap_starts;
+ 	req(RREQ_MONITOR, 1);
+ 	rx_keys(2);
+@@ -12043,7 +12060,24 @@ static void test_m17_menu_radio(void)
+ 	now += 650;
+ 	rx_keys(3);
+ 	CHECK(!hw.keyed);	// the diagnostic keeps its cap even with the normal timeout off
+-	physical_keys = 0;
++	rx_keys(0);
++	req(RREQ_MONITOR, 1);
++	rx_keys(2);
++	physical_keys = 3;
++	req(RREQ_PTT, RADIO_PTT_LOCAL_TEST);
++	CHECK(hw.keyed && sm.view.monitor);
++	req(RREQ_MONITOR, 0);
++	rx_keys(1);
++	CHECK(!hw.keyed && !sm.view.monitor);
++	rx_keys(0);
++	CHECK(tap_enabled);
++	req(RREQ_POWER_OFF, 0);
++	rx_keys(0);
++	poll_for(100);
++	CHECK(!tap_enabled && !sm.power_off_busy);
++	req(RREQ_POWER_OFF, 1);
++	rx_keys(0);
++	CHECK(tap_enabled);
+ 	boot();
+ 	CHECK(sm.view.vfo && sm.view.ch.mode == RADIO_MODE_M17 && sm.view.ch.tx_hz == 146525000 && !sm.view.scan);
+ 	CHECK(sm.view.power == board.power_count - 1 && sm.view.tot_s == 0);
+@@ -12067,6 +12101,31 @@ static void test_m17_menu_radio(void)
+ 	air_ev(&fair[0], AIR_EV_TX_DONE, NULL);
+ 	rx_keys(0);
+ 	CHECK(!hw.keyed);
++	m17_mic_level = 100;
++	rx_keys(0);
++	poll_for(RADIO_VOX_ATTACK_POLLS * RADIO_POLL_MS);
++	CHECK(hw.keyed && sm.view.vox_keyed);
++	air_ev(&fair[0], AIR_EV_TX_UNDERRUN, NULL);
++	rx_keys(0);
++	CHECK(!hw.keyed && !sm.view.vox_keyed);
++	rx_keys(0);
++	poll_for(RADIO_VOX_ATTACK_POLLS * RADIO_POLL_MS);
++	CHECK(!hw.keyed);	// same sustained sound must not immediately rekey
++	physical_keys = 1;
++	req(RREQ_PTT, RADIO_PTT_LOCAL_TEST);
++	CHECK(hw.keyed);	// physical PTT is still available
++	rx_keys(0);
++	CHECK(sm.m17_voice_finishing);
++	air_ev(&fair[0], AIR_EV_TX_DONE, NULL);
++	rx_keys(0);
++	CHECK(!hw.keyed);
++	m17_mic_level = 0;
++	poll_for(RADIO_POLL_MS);
++	m17_mic_level = 100;
++	poll_for(RADIO_VOX_ATTACK_POLLS * RADIO_POLL_MS);
++	CHECK(hw.keyed && sm.view.vox_keyed);	// a new utterance works after quiet
++	air_ev(&fair[0], AIR_EV_TX_DONE, NULL);
++	rx_keys(0);
+ 	fake_power.mic_level = NULL;
+ #endif
+ 	req(RREQ_VFO, 0);
+diff --git a/tests/host/settingsTest.c b/tests/host/settingsTest.c
+index cace9178..7e98a2e0 100644
+--- a/tests/host/settingsTest.c
++++ b/tests/host/settingsTest.c
+@@ -1249,6 +1249,87 @@ static void test_read_field(void)
+ 	      settings_zs_accept_of(s.zs_offers) == settings_zs_accept(&s));
+ }
+ 
++// A stock codeplug occupies the usual settings ring and journal on the DM-1701. Keep them intact while the
++// complete settings record, including M17 and ordinary VFO/user preferences, survives real store reinitialization.
++static void test_settings_fallback(void)
++{
++	hal_flash_map_t m = map;
++	m.openfw_end = 0x30000u;
++	m.settings_fallback_addr = 0x30000u;
++	sim_flash_create(FLASH_SIZE, &m);
++	uint8_t foreign[STORAGE_SECTOR];
++	fill(foreign, 37);
++	for (uint32_t a = m.settings_addr; a < m.journal_addr + 2u * STORAGE_SECTOR; a += STORAGE_SECTOR)
++		memcpy(&sim_flash_data[a], foreign, sizeof foreign);
++	CHECK(!storage_init() && storage_region() == STORAGE_REGION_FOREIGN);
++	CHECK(settings_init() == SETTINGS_DEFAULTS);
++	settings_t *w = settings_begin();
++	w->m17 = (m17_config_t){ .source = { 1, 2, 3, 4, 5, 6 }, .dest = { 6, 5, 4, 3, 2, 1 },
++		.can = 13, .rx_check = 1, .vox = 1 };
++	w->vfo_rx_hz = 425525000;
++	w->vfo_tx_hz = 425525000;
++	settings_set_vfo_mode_bw(w, RADIO_MODE_M17, RADIO_BW_12K5);
++	w->brightness = 57;
++	settings_t expected = *w, got;
++	settings_end(100);
++	settings_poll(100 + SETTINGS_SAVE_DELAY_MS);
++	CHECK(!storage_write(0x3000u, foreign, 4));	// codeplug edits remain guarded
++	sim_flash_power_on();
++	CHECK(!storage_init() && settings_init() == SETTINGS_LOADED);
++	settings_read(&got);
++	CHECK(memcmp(&got, &expected, sizeof got) == 0);
++
++	w = settings_begin();
++	w->m17.can = 7;
++	expected = *w;
++	settings_end(5000);
++	CHECK(settings_flush());	// knob off, before another debounce
++	sim_flash_power_on();
++	CHECK(!storage_init() && settings_init() == SETTINGS_LOADED);
++	settings_read(&got);
++	CHECK(memcmp(&got, &expected, sizeof got) == 0);
++	for (uint32_t a = m.settings_addr; a < m.journal_addr + 2u * STORAGE_SECTOR; a += STORAGE_SECTOR)
++		CHECK(memcmp(&sim_flash_data[a], foreign, sizeof foreign) == 0);
++
++	// The existing explicit preparation path moves the live settings to the primary ring.
++	CHECK(storage_claim_request());
++	settings_poll(6000);
++	CHECK(storage_ready());
++	memset(&sim_flash_data[m.settings_fallback_addr], 0xFF, m.settings_size);
++	boot();
++	settings_read(&got);
++	CHECK(memcmp(&got, &expected, sizeof got) == 0);
++	CHECK(!storage_write(m.settings_fallback_addr - 1, foreign, 2));
++
++	// If both areas hold unknown data, or the alternate ring cannot be read, do not program anything.
++	sim_flash_create(FLASH_SIZE, &m);
++	memcpy(&sim_flash_data[m.settings_addr], foreign, sizeof foreign);
++	memcpy(&sim_flash_data[m.settings_fallback_addr], foreign, sizeof foreign);
++	CHECK(!storage_init() && settings_init() == SETTINGS_FOREIGN);
++	w = settings_begin();
++	w->brightness = 25;
++	settings_end(7000);
++	CHECK(!settings_flush() && sim_flash_units() == 0);
++	memset(&sim_flash_data[m.settings_fallback_addr], 0xFF, m.settings_size);
++	sim_flash_bad_read(m.settings_fallback_addr, STORAGE_SECTOR);
++	CHECK(!storage_init() && settings_init() == SETTINGS_FOREIGN);
++	CHECK(sim_flash_units() == 0 && sim_flash_violations() == 0);
++}
++
++static void test_region_read_error(void)
++{
++	sim_flash_create(FLASH_SIZE, &map);
++	sim_flash_bad_read(map.journal_addr, 1);
++	CHECK(!storage_init() && storage_region() == STORAGE_REGION_NONE);
++	CHECK(!storage_claim_request() && sim_flash_units() == 0);
++	sim_flash_bad_read(0, 0);
++	boot();	// a valid ownership record does not make an unreadable journal safe to use
++	uint32_t written = sim_flash_units();
++	sim_flash_bad_read(map.journal_addr, 1);
++	CHECK(!storage_init() && storage_region() == STORAGE_REGION_NONE);
++	CHECK(!storage_claim_request() && sim_flash_units() == written);
++}
++
+ int main(void)
+ {
+ 	test_journal_basic();
+@@ -1271,6 +1352,8 @@ int main(void)
+ 	test_settings_bad_records();
+ 	test_settings_worn_sector();
+ 	test_write_across_sectors();
++	test_settings_fallback();
++	test_region_read_error();
+ 	sim_flash_free();
+ 	printf("# %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+ 	return failures ? 1 : 0;
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index dc1c817d..529ed86f 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -1273,6 +1273,7 @@ static sim_vfo_t vfo_other;
+ static settings_t m17_sim_settings;
+ settings_t *settings_begin(void) { return &m17_sim_settings; }
+ void settings_end(uint32_t ms) { (void)ms; }
++bool settings_can_save(void) { return true; }
+ void settings_m17_read(m17_config_t *out) { *out = m17_sim_settings.m17; }
+ #endif
+ static void sim_vfo_get(sim_vfo_t *o)
+@@ -1965,9 +1966,11 @@ bool ui_svc_vfo_sfr(uint8_t a)
+ 	changed();
+ 	return true;
+ }
+-bool ui_svc_mode(uint8_t mode)
++bool ui_svc_mode_set(uint8_t mode, bool use_vfo)
+ {
+ 	retune();
++	if (CONFIG_M17_VOICE && use_vfo && !view.vfo)
++		sim_vfo(true);
+ 	view.ch.mode = mode;
+ 	view.dmr.active = mode == RADIO_MODE_DMR;
+ 	if (view.vfo) {
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 7d324b06..093a12f3 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2357,6 +2357,12 @@ static int check_satellite_path_endpoint_colors(void)
+ 
+ #if CONFIG_M17_VOICE
+ static const flow_t m17_flows[] = {
++	{ "Mode is tile 4 from an FM memory", "down", "quick",
++	  "screen=quick shows=Mode hides=Copy_to_VFO mode=fm vfo=0", 1, false },
++	{ "Mode from an FM memory enters the VFO in DMR", "down", "quick 4",
++	  "screen=quick mode=dmr vfo=1 toast=VFO:_DMR", 2, false },
++	{ "Mode cycles through all four modes from an FM memory", "nxdn down", "quick 4 4 4 4",
++	  "screen=quick mode=fm vfo=1 toast=VFO:_FM", 5, false },
+ 	{ "M17 setup from Settings", "", "ok 7 up ok",
+ 	  "screen=m17-setup shows=Callsign shows=Destination shows=Not_set shows=CAN_RX_check", 4, false },
+ 	{ "M17 setup from Quick", "vfokey dlmode:m17", "quick 2",
+-- 
+2.53.0
+
