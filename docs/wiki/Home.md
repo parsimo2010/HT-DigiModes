@@ -2,6 +2,14 @@
 
 M17 is a digital voice mode. You choose a frequency as you would for analog FM, but an M17 call also carries your callsign, a destination, and a Channel Access Number (CAN). This guide is for the **HT DigiModes DM-1701 menu build**, not stock Baofeng firmware or the earlier M17 bench image.
 
+## Install experimental v0.1
+
+Download the **.bin** from the [v0.1 release](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1). Use the [RadioFoundry online flasher](https://radiofoundry.org/flash/) with the Baofeng DM-1701 USB programming cable. If you're still on factory firmware, install regular RadioFoundry first and keep the full backup privately.
+
+For the experimental build, choose **Install**, select **Baofeng DM-1701**, and on the **Build** step expand **Use my own firmware build** to select the **.bin**. Connect the radio powered on normally and choose **RadioFoundry** under **Current Firmware**. The browser handled update mode automatically in the tested install and produced a full backup. Follow its instructions if it asks for manual entry.
+
+**Experimental, not fully tested.** Licensed amateur operators are responsible for their own transmissions. The [release notes](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1) explain what was tested.
+
 ## Make your first simplex call
 
 1. From Home, press **\*** to open Quick Settings. Press **4 Mode** until the screen says **M17**, then press red **Back**. Mode opens the VFO if you were on a saved channel. The VFO lets you tune directly without changing that memory.
@@ -39,7 +47,7 @@ M17 is a digital voice mode. You choose a frequency as you would for analog FM, 
 
 Check that both radios are on the intended transmit and receive frequencies, both say **M17**, and the speaker volume is up. Start with **All** and **CAN RX check Off** on both ends. If that works, try a directed call to the receiving radio's exact callsign. Turn **CAN RX check On** last, and check that the transmitting and receiving CAN settings match. If the radio reports **No M17 callsign** when you press PTT, set **Callsign** in M17 settings.
 
-The earlier build passed live two-way M17 voice and data. The startup and settings candidate has been tested on a computer but not on a handset. After flashing, save your M17 setup, turn the knob off and back on, and recheck the settings and mode before trying RF. The programming accessory's PTT input is disabled in this image. Use the radio's own PTT button. For the image, test checklist and fallback, see the [current build and bench record](https://github.com/parsimo2010/HT-DigiModes/blob/main/notes/dm1701-m17-startup-settings.md). The [main README TODO list](https://github.com/parsimo2010/HT-DigiModes#todo--m17-firmware-and-bench-verification) separates features still to implement from bench checks.
+An earlier build passed live two-way M17 voice and data. On the v0.1 build, the operator reported a passed M17 echo test through an MMDVM modem and received audio from other users on an M17 reflector. This was a smoke test on one setup. After flashing, save your M17 setup, turn the knob off and back on, and recheck the settings and mode before trying RF. The programming accessory's PTT input is disabled in this image. Use the radio's own PTT button. For the image, test checklist and fallback, see the [current build and bench record](https://github.com/parsimo2010/HT-DigiModes/blob/main/notes/dm1701-m17-startup-settings.md). The [main README TODO list](https://github.com/parsimo2010/HT-DigiModes#todo--m17-firmware-and-bench-verification) separates features still to implement from bench checks.
 
 ### Further reading
 

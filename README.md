@@ -4,7 +4,9 @@ A research lab to develop standalone M17 on a Baofeng DM-1701 and host-assisted 
 
 **Standalone M17 voice and data passed on the earlier DM-1701 bench image.** On 425.525 MHz, the unplugged handheld played an entire spoken phrase, including three digits the operator identified blind. In the reverse direction the LibreSDR received all 114 voice frames and recovered the operator’s words and digits. That image also passed the six-frame data test in both directions. Normal PTT uses the radio’s microphone. [Operating instructions and firmware build](notes/dm1701-m17-voice.md) · [Current handoff](notes/next-session.md).
 
-**A new DM-1701 M17 candidate fixes first-use Mode selection and settings persistence.** Quick **4 Mode** is available on both memory channels and the VFO. The candidate keeps callsign, destination and other settings across restarts in the flash simulator, even when the usual settings area holds factory data. It has not been flashed to the lab handset. [Build and browser installation](notes/dm1701-m17-startup-settings.md) · [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
+**The experimental DM-1701 M17 v0.1 prerelease is available.** The operator installed it from the browser, passed an M17 echo test through an MMDVM modem, and heard other users on an M17 reflector. Quick **4 Mode** is available from memory and VFO, and host tests cover retention of callsign, destination and other settings. This is an initial smoke test, not full validation. [v0.1 download and installation](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1) · [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
+
+For a first install, start with regular RadioFoundry on the DM-1701, then install this release's **.bin** using the browser flasher. The tested RadioFoundry-to-M17 path started with the radio on normally and did not need a manual DFU key sequence. [RadioFoundry online flasher](https://radiofoundry.org/flash/)
 
 ## TODO — M17 firmware and bench verification
 
@@ -38,6 +40,6 @@ python3 scripts/lab.py status
 python3 -m unittest discover -s tests -v
 ```
 
-The [GNU Radio reference vectors](notes/m17-reference.md), [RadioFoundry build](notes/dm1701-build.md) and [LibreSDR qualification](hardware/libresdr/qualification.md) document the pieces used for the live test. Firmware, factory backups, station identifiers and RF recordings stay in private storage.
+The [GNU Radio reference vectors](notes/m17-reference.md), [RadioFoundry build](notes/dm1701-build.md) and [LibreSDR qualification](hardware/libresdr/qualification.md) document the pieces used for the live test. Factory firmware, proprietary codecs, backups, station identifiers and RF recordings stay in private storage.
 
 **Upstream references:** <https://github.com/RadioFoundry/RadioFoundry>, <https://github.com/M17-Project/gr-m17>, <https://github.com/drowe67/radae>.

@@ -1,6 +1,6 @@
 # Native Linux bench handoff
 
-**The last verified install on the DM-1701 is `a9d2fc38`.** The booted revision and two matching factory calibration readbacks were verified. The operator reported that Quick 4 initially offered Copy to VFO and that settings did not survive power-off. The [follow-up candidate](dm1701-m17-startup-settings.md) fixes both in host tests. The operator will flash it. No new installation or RF test is recorded. [Previous install](dm1701-m17-operating.md) · [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
+**The operator installed DM-1701 M17 v0.1 (`d34a98ab`) through the browser flasher.** It made a full backup without requiring manual DFU entry. The operator reported an M17 echo test pass through an MMDVM modem and audio from other users on an M17 reflector. Quick 4 and power-cycle persistence are verified in host tests, but the full handset checklist is still open. [v0.1 build and smoke test](dm1701-m17-startup-settings.md) · [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
 
 ## Last RF-verified fallback — 1d27b1a3
 
@@ -10,9 +10,9 @@ The matching private image is `rfoundry_dm1701_m17_voice_codec.bin` in the direc
 
 ## Next session — verify Mode and settings, then exercise M17 controls
 
-After the operator installs the [follow-up candidate](dm1701-m17-startup-settings.md), verify Quick 4 and power-cycle persistence before any RF check. Then use [the README TODO list](../README.md#todo--m17-firmware-and-bench-verification) to pick checks, and the [Wiki](https://github.com/parsimo2010/HT-DigiModes/wiki) for exact keypad paths. Start by checking every power preset, a configured TX timeout, and timeout Off. Then verify monitor, VOX, directed calls and CAN. Scan and dual watch with M17 are still implementation work, not just unverified firmware options.
+On the installed [v0.1 build](dm1701-m17-startup-settings.md), verify Quick 4 and power-cycle persistence before the next RF check. Then use [the README TODO list](../README.md#todo--m17-firmware-and-bench-verification) to pick checks, and the [Wiki](https://github.com/parsimo2010/HT-DigiModes/wiki) for exact keypad paths. Start by checking every power preset, a configured TX timeout, and timeout Off. Then verify monitor, VOX, directed calls and CAN. Scan and dual watch with M17 are still implementation work, not just unverified firmware options.
 
-Revision 67eb376f is a first-menu fallback with a fixed M17 power and the legacy voice-duration cap. The earlier 1d27b1a3 image is the last software verified with two-way live RF. The private build records distinguish the three.
+Revision 67eb376f is a first-menu fallback with a fixed M17 power and the legacy voice-duration cap. The earlier 1d27b1a3 image remains the fallback with independently recorded two-way voice and data. The v0.1 modem/reflector smoke test is operator-reported and not an equivalent measurement.
 
 ## Historical setup and known reference replay
 

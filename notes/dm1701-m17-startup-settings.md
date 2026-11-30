@@ -1,6 +1,6 @@
-# DM-1701 M17 startup and settings candidate
+# DM-1701 M17 v0.1 startup and settings build
 
-**Firmware `d34a98ab` is ready for operator testing. NOT RUN ON HARDWARE.** The last verified install remains [`a9d2fc38`](dm1701-m17-operating.md). That update did not write the SPI flash, so it left the original codeplug data intact.
+**The operator installed firmware `d34a98ab` on the DM-1701 through the RadioFoundry web flasher.** Starting from [`a9d2fc38`](dm1701-m17-operating.md), the browser handled update mode without a manual DFU key sequence and produced a full backup. The operator reported an M17 echo test pass through an MMDVM modem and heard other users on an M17 reflector. This is a single-setup smoke test. No separate handset power-cycle check, calibration comparison, or full RF regression was reported for this revision. [Experimental v0.1 prerelease](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1)
 
 ## What changed
 
@@ -10,8 +10,8 @@
 
 ## Flash your local build
 
-1. Use the **Baofeng DM-1701** route in the [RadioFoundry web flasher](https://radiofoundry.org/flash/). In the **Install** build step, expand **Use my own firmware build**, then choose **Firmware file (.bin)** and select the plain application. The normal **Update** action selects an upstream RadioFoundry build, not this M17 build.
-2. Keep the existing codec if the flasher recognizes it. If it asks for a manufacturer image, provide your supported private DM-1701 stock file. The plain application does not contain the proprietary DMR/NXDN codec. Do not select the codec-merged private file in the browser's plain binary picker.
+1. If the radio is on factory firmware, install regular RadioFoundry and retain a full private backup first. Once that build boots, use the **Baofeng DM-1701** route in the [RadioFoundry web flasher](https://radiofoundry.org/flash/). In the **Install** build step, expand **Use my own firmware build**, then choose **Firmware file (.bin)** and select the plain application. The normal **Update** action selects an upstream RadioFoundry build, not this M17 build.
+2. Start with the radio powered on normally. Select **RadioFoundry** at **Current Firmware** and keep the existing codec if the flasher recognizes it. The browser handled the update-mode transition in the tested install. Follow its prompts if it asks for manual update mode. If it asks for a manufacturer image, provide your supported private DM-1701 stock file. The plain application does not contain the proprietary DMR/NXDN codec. Do not select the codec-merged private file in the browser's plain binary picker.
 3. Keep the existing recovery and calibration backups. This candidate does not need **Prepare Radio** to retain its settings. That upstream action deliberately reclaims the stock-overlapping SPI area after backup and is only needed if you want RadioFoundry to write the codeplug there.
 4. After boot, confirm `d34a98ab` in **Settings → My radio → About**. Open Quick Settings from a saved FM channel if available, and make sure **4 Mode** is already present. Cycle to M17.
 5. Save your callsign, destination, and a nonzero CAN. Toggle **CAN RX check** and change a harmless preference such as display brightness. Turn the radio off with the knob, turn it back on, and recheck the mode, frequency and values. No transmission is needed to verify either reported bug.
