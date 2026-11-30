@@ -12,17 +12,27 @@ For a first install, start with regular RadioFoundry on the DM-1701, then instal
 
 An unchecked bench test is not a reason to hide a working control. The implementation list below is separate from features the firmware already exposes for testing.
 
-### Features still to implement
+### Local DM-1701 candidate
 
-- [ ] **Scan and dual watch with an M17 VFO.** Make the M17 decoder survive receiver hops, detect M17 activity, and make PTT follow the selected VFO. The DM-1701 can time-share its receiver, but it cannot listen on two frequencies simultaneously. The current M17 tap takes the receiver exclusively, so working M17 scan and dual watch are not implemented.
-- [ ] **Late entry, metadata changes and caller display.** Rebuild the link header from the six fragments repeated during a stream so a radio that misses the opening header can join and a running call can accept validated metadata updates. Show the received source callsign, destination and CAN, and consider a reply-to-caller shortcut.
-- [ ] **Stored M17 channels and contacts.** Save a name, RX/TX frequencies, transmit power, destination and CAN per M17 memory. Add a clear front-panel and codeplug workflow that preserves existing FM, DMR and NXDN memories.
-- [ ] **Interoperability beyond plain Codec2 3200 voice.** Evaluate 1600 voice plus data, M17 packet mode, text messaging and standard metadata. The six-frame diagnostic is not a general messaging feature.
-- [ ] **Accessory PTT.** Separate a real accessory press from the programming plug grounding the same input during insertion. Verify an accessory path that does not key the radio when USB is connected.
-- [ ] **M17 low-power receive.** Investigate an idle/sleep strategy that saves battery without missing short M17 preambles or adding excessive audio delay.
+The [unpublished test build](notes/dm1701-m17-test-candidate.md) adds scan and dual watch with an M17 VFO, late
+entry and validated metadata updates, caller display, named M17 memories, six saved M17 contacts, and incoming
+packet text. Host checks passed. The candidate has not been flashed or tested on a handset.
+
+### Work still open
+
+- [ ] **Packet transmit and Codec2 1600 voice+data.** This candidate receives plaintext SMS packets. It does
+  not send SMS and does not play Codec2 1600. The reference 1600 framing and codec worked on Linux, but the
+  pinned embedded codec only implements 3200. The diagnostic burst remains a separate stream test.
+- [ ] **Accessory PTT.** The programming plug and an accessory switch can assert the same GPIO. Leave
+  accessory PTT disabled until a cable or hardware signal can distinguish the two before a press can key.
+- [ ] **M17 low-power receive.** Simple periodic RF sleep lost packets in a host model even without hardware
+  wake-up delays. Keep the receiver awake until a carrier-triggered or otherwise measured alternative can
+  preserve short transmissions.
 
 ### Features ready for bench or usability checks
 
+- [ ] **New candidate features.** Verify late entry, WPSD metadata changes, caller display, scan and dual watch,
+  M17 codeplug memories, contacts and incoming SMS. Use the [short handset checklist](notes/dm1701-m17-test-candidate.md#handset-checklist).
 - [ ] **Power and timeout.** Step through every preset with Quick **1 Power** and **SK3**. Verify that the preset persists, measure output and modulation at each level, test a configured TX timeout, and confirm that **Off** leaves voice controlled by PTT release.
 - [ ] **M17 voice and addressing.** The operator confirmed that v0.1.3 fixed the receive problem and made an on-air contact. Systematically test **ECHO**, calls to your callsign, calls to another callsign, matching and mismatched CAN, **Hear all**, and **SK1** monitor on the handset. Confirm **No M17 callsign** leaves TX off until setup. [Bugfix and test record](notes/dm1701-m17-rx-policy.md)
 - [ ] **VOX and controls during receive.** Check attack, quiet tail and manual PTT takeover. Play an incoming call while changing power or volume and confirm the audio keeps playing. Check tone prompts and volume behavior on the physical radio.

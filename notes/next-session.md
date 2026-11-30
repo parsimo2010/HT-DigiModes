@@ -8,9 +8,12 @@
 
 The matching private image is `rfoundry_dm1701_m17_voice_codec.bin` in the directory named in `current-voice-stage` under `$(cat "$KIT/radio/m17-trace-current")`. Its SHA-256 is `b33fc5cdc82a74ac9c8cae6b83a17490294bf0312fd9925359ed1e1c9001b477`. A fresh worktree reproduced it byte for byte. The same directory contains the loader preview, write log, calibration readback, voice counters and SDR recordings. The prior data RX and TX builds and the original stock recovery kit remain available privately. [Data receiver record](dm1701-m17-rx.md) · [Original transmitter record](dm1701-m17-first-rf.md).
 
-## Next session — verify the receive controls and remaining RF cases
+## Next session — try the local DM-1701 candidate
 
-Keep [v0.1.3](dm1701-m17-rx-policy.md) as the baseline. Use a new Codec2 3200 call for each check so the DM-1701 hears the opening header. Test **Hear all** with a call to a different station, check that **CAN RX check** still applies, and confirm both settings after power off and on. Test ECHO on the same release and confirm ordinary reception with the cable removed. If a downlink drops audio mid-call, compare stream rejections with the metadata changes in the private WPSD trace. Leave the known-good receive policy in place while addressing late entry. See [the README TODO list](../README.md#todo--m17-firmware-and-bench-verification) for the remaining checks.
+[Build and handset checklist](dm1701-m17-test-candidate.md). The candidate is unflashed and unpublished.
+Keep [v0.1.3](dm1701-m17-rx-policy.md) as the known-good rollback. Start with ordinary receive before testing
+late entry, scan, or a memory. For a fresh comparison call, let both images hear the opening header. If
+downlink audio drops, record the RF, the frame counters and whether the caller or CAN display changed.
 
 Revision 67eb376f is a first-menu fallback with a fixed M17 power and the legacy voice-duration cap. The earlier 1d27b1a3 image remains the fallback with independently recorded two-way voice and data. The v0.1 modem/reflector smoke test is operator-reported and not an equivalent measurement.
 
