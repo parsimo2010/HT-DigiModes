@@ -1,5 +1,7 @@
 # DM-1701 M17 v0.1 startup and settings build
 
+**Superseded by [v0.1.1](dm1701-m17-reflector-rx.md)** for reflector-addressed receive. The results and image below describe v0.1.
+
 **The operator installed firmware `d34a98ab` on the DM-1701 through the RadioFoundry web flasher.** Starting from [`a9d2fc38`](dm1701-m17-operating.md), the browser handled update mode without a manual DFU key sequence and produced a full backup. The operator reported an M17 echo test pass through an MMDVM modem and heard other users on an M17 reflector. This is a single-setup smoke test. No separate handset power-cycle check, calibration comparison, or full RF regression was reported for this revision. [Experimental v0.1 prerelease](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1)
 
 ## What changed

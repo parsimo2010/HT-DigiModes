@@ -2,13 +2,13 @@
 
 M17 is a digital voice mode. You choose a frequency as you would for analog FM, but an M17 call also carries your callsign, a destination, and a Channel Access Number (CAN). This guide is for the **HT DigiModes DM-1701 menu build**, not stock Baofeng firmware or the earlier M17 bench image.
 
-## Install experimental v0.1
+## Install experimental v0.1.1
 
-Download the **.bin** from the [v0.1 release](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1). Use the [RadioFoundry online flasher](https://radiofoundry.org/flash/) with the Baofeng DM-1701 USB programming cable. If you're still on factory firmware, install regular RadioFoundry first and keep the full backup privately.
+Download the **.bin** from the [v0.1.1 release](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.1). Use the [RadioFoundry online flasher](https://radiofoundry.org/flash/) with the Baofeng DM-1701 USB programming cable. If you're still on factory firmware, install regular RadioFoundry first and keep the full backup privately.
 
 For the experimental build, choose **Install**, select **Baofeng DM-1701**, and on the **Build** step expand **Use my own firmware build** to select the **.bin**. Connect the radio powered on normally and choose **RadioFoundry** under **Current Firmware**. The browser handled update mode automatically in the tested install and produced a full backup. Follow its instructions if it asks for manual entry.
 
-**Experimental, not fully tested.** Licensed amateur operators are responsible for their own transmissions. The [release notes](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1) explain what was tested.
+**Experimental, not fully tested.** Licensed amateur operators are responsible for their own transmissions. The [release notes](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.1) explain what was tested.
 
 ## Make your first simplex call
 
@@ -24,10 +24,10 @@ For the experimental build, choose **Install**, select **Baofeng DM-1701**, and 
 
 | On the radio | What it means | How to use it |
 | --- | --- | --- |
-| **Callsign** | Your station's identity. Every M17 transmission includes it so the other radio knows who sent the call. It is separate from a numeric **DMR ID**. | Press **OK** to edit and **OK** to save. If this field is **Not set**, M17 can receive broadcasts but won't transmit. |
-| **Destination** | Who the transmission is meant for. **All** is a broadcast. A callsign addresses a particular station. A compatible repeater or gateway may give you a specific destination to enter. Addressing is not encryption. | Use **All** for a general call or first simplex check. From M17 Home, press **#** to edit this field directly. To return to **All**, erase the whole field and press **OK**. |
+| **Callsign** | Your station's identity. Every M17 transmission includes it so the other radio knows who sent the call. It is separate from a numeric **DMR ID**. | Press **OK** to edit and **OK** to save. If this field is **Not set**, M17 can receive broadcasts and reflector calls but won't transmit. |
+| **Destination** | Who your transmission is meant for. This setting does not filter incoming calls. **All** is a broadcast. A callsign addresses a particular station. A compatible repeater or gateway may give you a specific destination to enter. Addressing is not encryption. | Use **All** for a general call or first simplex check. From M17 Home, press **#** to edit this field directly. To return to **All**, erase the whole field and press **OK**. |
 | **CAN** | A number from **0–15** sent with every call. It lets a receiver tell apart stations or systems using the same frequency. It is not a channel number or a privacy setting. | Press **OK**, use **Up/Down** or the channel knob, then **OK** to save. **Back** cancels. If using a repeater, match its published CAN. |
-| **CAN RX check** | Controls whether the radio ignores calls with a different CAN. It does not change the CAN you transmit or the destination a call is addressed to. | Press **OK** to toggle. **Off** is useful when listening for a first test. **On** lets through only calls whose CAN matches yours. With either setting, the radio normally plays broadcasts and calls to your own callsign. Hold **SK1** (above PTT) to monitor the next supported call regardless of destination or CAN. |
+| **CAN RX check** | Controls whether the radio ignores calls with a different CAN. It does not change the CAN you transmit or the destination a call is addressed to. | Press **OK** to toggle. **Off** is useful when listening for a first test. **On** lets through only calls whose CAN matches yours. Normal receive accepts broadcasts, calls to your callsign, and reflector module calls like `M17-M17 Z`. Hold **SK1** (above PTT) to monitor the next supported call regardless of destination or CAN. |
 | Quick **1 Power** | The transmit power preset. It changes output power, not the M17 waveform. | Each press steps through the radio's full list of presets. The lowest side key (**SK3**) does the same. The VFO saves your selection. |
 | **TX timeout** | The maximum length of a voice transmission while you hold PTT. | Go to **Settings → Talk & listen → TX timeout**. Select the desired limit or **Off**. **Off** keeps transmitting while you hold PTT, until you let go or a normal radio protection intervenes. |
 | Quick **6 VOX** | Voice-operated transmit. When enabled, microphone audio can start a transmission without pressing PTT. | M17 VOX starts off and is independent of FM VOX. Switch it on when you want voice activation. The radio ends the transmission after the quiet tail. Use physical PTT for the initial bench check. |
@@ -47,7 +47,9 @@ For the experimental build, choose **Install**, select **Baofeng DM-1701**, and 
 
 Check that both radios are on the intended transmit and receive frequencies, both say **M17**, and the speaker volume is up. Start with **All** and **CAN RX check Off** on both ends. If that works, try a directed call to the receiving radio's exact callsign. Turn **CAN RX check On** last, and check that the transmitting and receiving CAN settings match. If the radio reports **No M17 callsign** when you press PTT, set **Callsign** in M17 settings.
 
-An earlier build passed live two-way M17 voice and data. On the v0.1 build, the operator reported a passed M17 echo test through an MMDVM modem and received audio from other users on an M17 reflector. This was a smoke test on one setup. After flashing, save your M17 setup, turn the knob off and back on, and recheck the settings and mode before trying RF. The programming accessory's PTT input is disabled in this image. Use the radio's own PTT button. For the image, test checklist and fallback, see the [current build and bench record](https://github.com/parsimo2010/HT-DigiModes/blob/main/notes/dm1701-m17-startup-settings.md). The [main README TODO list](https://github.com/parsimo2010/HT-DigiModes#todo--m17-firmware-and-bench-verification) separates features still to implement from bench checks.
+If DroidStar through your hotspot played only with **SK1** held on v0.1, install v0.1.1. Confirm `d74204fd` under **Settings → My radio → About**. Leave **CAN RX check Off** for the first test and let a new DroidStar transmission start with **SK1 released**. The bugfix passed a host test with the reflector module destination. A live check on this release is still pending. [Current build and test record](https://github.com/parsimo2010/HT-DigiModes/blob/main/notes/dm1701-m17-reflector-rx.md)
+
+After flashing, save your M17 setup, turn the knob off and back on, and recheck the settings and mode before trying RF. The programming accessory's PTT input is disabled in this image. Use the radio's own PTT button. The [main README TODO list](https://github.com/parsimo2010/HT-DigiModes#todo--m17-firmware-and-bench-verification) separates features still to implement from bench checks.
 
 ### Further reading
 

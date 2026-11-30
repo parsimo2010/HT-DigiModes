@@ -1,6 +1,6 @@
 # Native Linux bench handoff
 
-**The operator installed DM-1701 M17 v0.1 (`d34a98ab`) through the browser flasher.** It made a full backup without requiring manual DFU entry. The operator reported an M17 echo test pass through an MMDVM modem and audio from other users on an M17 reflector. Quick 4 and power-cycle persistence are verified in host tests, but the full handset checklist is still open. [v0.1 build and smoke test](dm1701-m17-startup-settings.md) · [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
+**DM-1701 M17 v0.1.1 (`d74204fd`) fixes normal receive for legacy reflector module destinations.** The operator's installed v0.1 (`d34a98ab`) transmitted through the MMDVM hotspot, but DroidStar receive through M17-M17 Z needed SK1. Host tests reproduced the rejection of the module address and verified the fix. v0.1.1 has not been installed or tested over RF in this session. [Bugfix build and retest](dm1701-m17-reflector-rx.md) · [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
 
 ## Last RF-verified fallback — 1d27b1a3
 
@@ -8,9 +8,9 @@
 
 The matching private image is `rfoundry_dm1701_m17_voice_codec.bin` in the directory named in `current-voice-stage` under `$(cat "$KIT/radio/m17-trace-current")`. Its SHA-256 is `b33fc5cdc82a74ac9c8cae6b83a17490294bf0312fd9925359ed1e1c9001b477`. A fresh worktree reproduced it byte for byte. The same directory contains the loader preview, write log, calibration readback, voice counters and SDR recordings. The prior data RX and TX builds and the original stock recovery kit remain available privately. [Data receiver record](dm1701-m17-rx.md) · [Original transmitter record](dm1701-m17-first-rf.md).
 
-## Next session — verify Mode and settings, then exercise M17 controls
+## Next session — confirm normal receive through the hotspot
 
-On the installed [v0.1 build](dm1701-m17-startup-settings.md), verify Quick 4 and power-cycle persistence before the next RF check. Then use [the README TODO list](../README.md#todo--m17-firmware-and-bench-verification) to pick checks, and the [Wiki](https://github.com/parsimo2010/HT-DigiModes/wiki) for exact keypad paths. Start by checking every power preset, a configured TX timeout, and timeout Off. Then verify monitor, VOX, directed calls and CAN. Scan and dual watch with M17 are still implementation work, not just unverified firmware options.
+After installing [v0.1.1](dm1701-m17-reflector-rx.md), confirm Quick 4, power-cycle persistence and the expected hotspot frequency. Leave the transmit destination at `#ALL` and turn **CAN RX check Off**. With SK1 released before the start of the over, send plain Codec2 3200 voice from DroidStar through M17-M17 Z and the MMDVM hotspot. Record whether the handheld plays it. Then use [the README TODO list](../README.md#todo--m17-firmware-and-bench-verification) for the remaining checks, including matching and mismatched CAN, directed calls, power, timeout and VOX. M17 scan and dual watch still need implementation.
 
 Revision 67eb376f is a first-menu fallback with a fixed M17 power and the legacy voice-duration cap. The earlier 1d27b1a3 image remains the fallback with independently recorded two-way voice and data. The v0.1 modem/reflector smoke test is operator-reported and not an equivalent measurement.
 
