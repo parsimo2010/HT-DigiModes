@@ -4,8 +4,8 @@ M17 is a digital voice mode. You choose a frequency as you would for analog FM, 
 
 ## Make your first simplex call
 
-1. From Home, press green **OK**, then **4** for **Zones**. Select **VFO** at the top and press **OK**. VFO is the screen where you tune a frequency directly, without making a saved channel.
-2. Enter the agreed M17 simplex frequency and press **OK**. Press **\*** for Quick Settings, then **4 Mode** until the screen says **M17**. Each press of **4** while Quick Settings is open steps to the next mode. Press red **Back** to return Home.
+1. From Home, press **\*** to open Quick Settings. Press **4 Mode** until the screen says **M17**, then press red **Back**. Mode opens the VFO if you were on a saved channel. The VFO lets you tune directly without changing that memory.
+2. Enter the agreed M17 simplex frequency and press **OK**. Confirm Quick **5 TX freq** has no split for a simplex call.
 3. Open **\*** → **2 Setup**. You can also get there from **OK** → **Settings** → **M17**, even when you are in FM or DMR.
 4. Enter your own **Callsign**. Leave **Destination** at **All**, **CAN** at **0**, and **CAN RX check** **Off** for an initial simplex test, unless the other operator has specified a different CAN. On Home check the receive frequency and destination, and make sure the transmit frequency has no split.
 5. Set the transmit power with **\*** → **1 Power**, or use **SK3** at the bottom of the side keys. Hold the handset's **PTT**, speak into the microphone, then release it to listen. The radio receives M17 automatically. Turn up the volume to hear the other station.
@@ -31,15 +31,15 @@ M17 is a digital voice mode. You choose a frequency as you would for analog FM, 
 
 ## Switching modes and checking the radio
 
-- **FM, DMR, and NXDN stay separate.** In the VFO, **\*** → **4 Mode** cycles **FM → DMR → NXDN → M17 → FM** on this build. FM means analog voice, including on a simplex frequency. **DMR ID and name** remains under **Settings → My radio**. The private test image includes the locally merged voice codec needed for DMR and NXDN.
+- **Quick 4 is always Mode.** Press **\*** → **4 Mode** to cycle **FM → DMR → NXDN → M17 → FM**. From a saved channel, the radio opens its VFO in the next mode without copying or editing the memory. If the VFO already has a frequency and split, it keeps them. Check both frequencies before transmitting. **DMR ID and name** remains under **Settings → My radio**. DMR and NXDN voice require the existing or locally installed voice codec.
 - **M17 uses one VFO.** Selecting M17 stops dual watch and band scan. Quick **7 Dual watch** and **Tools → Scan** are unavailable in M17. Holding **SK2**, the key just below PTT, won't restart it. An M17 VFO cannot be watched as the other pane from a non-M17 mode either. To use dual watch again, select an eligible non-M17 mode and turn it back on.
-- **Some controls are fixed or unavailable.** M17 uses the fixed narrow radio profile required for its waveform. The FM bandwidth and tone controls do not change it. Use CAN RX check or hold SK1 for M17 receive filtering. This build saves M17 settings and the VFO mode across restarts, but it does not store M17 as a codeplug channel. It sends plain Codec2 3200 voice. The monitor-plus-PTT data burst is a bench diagnostic, not a messaging feature.
+- **Some controls are fixed or unavailable.** M17 uses the fixed narrow radio profile required for its waveform. The FM bandwidth and tone controls do not change it. Use CAN RX check or hold SK1 for M17 receive filtering. The follow-up candidate saves M17 settings and VFO mode separately from the codeplug. It does not store M17 as a codeplug channel. It sends plain Codec2 3200 voice. The monitor-plus-PTT data burst is a bench diagnostic, not a messaging feature.
 
 ## If you hear nothing
 
 Check that both radios are on the intended transmit and receive frequencies, both say **M17**, and the speaker volume is up. Start with **All** and **CAN RX check Off** on both ends. If that works, try a directed call to the receiving radio's exact callsign. Turn **CAN RX check On** last, and check that the transmitting and receiving CAN settings match. If the radio reports **No M17 callsign** when you press PTT, set **Callsign** in M17 settings.
 
-The earlier build passed live two-way M17 voice and data. This menu build is a test candidate. The new controls have been tested on a computer. Transmit power, VOX, and duration still need an on-air or conducted check on the DM-1701. The lab radio booted the installed image with matching factory calibration. On-radio keypad acceptance and over-the-air tests are still pending. The programming accessory's PTT input is disabled in this image. Use the radio's own PTT button. For the image, test checklist and fallback, see the [current build and bench record](https://github.com/parsimo2010/HT-DigiModes/blob/main/notes/dm1701-m17-operating.md). The [main README TODO list](https://github.com/parsimo2010/HT-DigiModes#todo--m17-firmware-and-bench-verification) separates features still to implement from bench checks.
+The earlier build passed live two-way M17 voice and data. The startup and settings candidate has been tested on a computer but not on a handset. After flashing, save your M17 setup, turn the knob off and back on, and recheck the settings and mode before trying RF. The programming accessory's PTT input is disabled in this image. Use the radio's own PTT button. For the image, test checklist and fallback, see the [current build and bench record](https://github.com/parsimo2010/HT-DigiModes/blob/main/notes/dm1701-m17-startup-settings.md). The [main README TODO list](https://github.com/parsimo2010/HT-DigiModes#todo--m17-firmware-and-bench-verification) separates features still to implement from bench checks.
 
 ### Further reading
 

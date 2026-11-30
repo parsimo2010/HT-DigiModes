@@ -1,6 +1,6 @@
 # DM-1701 M17 operating-controls build
 
-**Firmware revision a9d2fc38 is installed on the lab DM-1701.** Prepare the private codec-merged image using the [pinned Linux toolchain](dm1701-build.md) and the current build script. The [Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki) has the exact keypad paths. The [README TODO list](../README.md#todo--m17-firmware-and-bench-verification) separates missing implementation from tests still to run.
+**Firmware revision a9d2fc38 is installed on the lab DM-1701.** The [startup and settings candidate](dm1701-m17-startup-settings.md) is its unflashed successor. Use the [pinned Linux toolchain](dm1701-build.md) and the build script from lab commit `c0ff190` to reproduce this historical image. The [Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki) has the exact keypad paths. The [README TODO list](../README.md#todo--m17-firmware-and-bench-verification) separates missing implementation from tests still to run.
 
 ## Bench assumptions removed
 
@@ -21,7 +21,9 @@ Conventional FM, DMR and NXDN remain in the test profile. A trial with the full 
 ```bash
 export RADIOFOUNDRY="$HOME/ht-m17/RadioFoundry"
 export STOCK_CSV="$HOME/ht-m17-private/radio/radioddity-v0203-csv.bin"
-scripts/build_dm1701_m17.sh "$HOME/ht-m17-private/radio/dm1701-m17-operating-rc2"
+git worktree add --detach "$HOME/ht-m17/lab-m17-operating-history" c0ff190
+"$HOME/ht-m17/lab-m17-operating-history/scripts/build_dm1701_m17.sh" \
+  "$HOME/ht-m17-private/radio/dm1701-m17-operating-rc2"
 ```
 
 Both clean builds produced these SHA-256 values using GCC 14.2.1.

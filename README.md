@@ -4,7 +4,7 @@ A research lab to develop standalone M17 on a Baofeng DM-1701 and host-assisted 
 
 **Standalone M17 voice and data passed on the earlier DM-1701 bench image.** On 425.525 MHz, the unplugged handheld played an entire spoken phrase, including three digits the operator identified blind. In the reverse direction the LibreSDR received all 114 voice frames and recovered the operator’s words and digits. That image also passed the six-frame data test in both directions. Normal PTT uses the radio’s microphone. [Operating instructions and firmware build](notes/dm1701-m17-voice.md) · [Current handoff](notes/next-session.md).
 
-**DM-1701 M17 firmware a9d2fc38 is installed on the lab handset and ready for manual testing.** The handset can set its own callsign, destination and CAN. M17 voice uses the selected transmit power and the normal TX timeout, including Off. [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki) · [Current build, installation and bench record](notes/dm1701-m17-operating.md).
+**A new DM-1701 M17 candidate fixes first-use Mode selection and settings persistence.** Quick **4 Mode** is available on both memory channels and the VFO. The candidate keeps callsign, destination and other settings across restarts in the flash simulator, even when the usual settings area holds factory data. It has not been flashed to the lab handset. [Build and browser installation](notes/dm1701-m17-startup-settings.md) · [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
 
 ## TODO — M17 firmware and bench verification
 
@@ -26,7 +26,7 @@ An unchecked bench test is not a reason to hide a working control. The implement
 - [ ] **VOX and controls during receive.** Check attack, quiet tail and manual PTT takeover. Play an incoming call while changing power or volume and confirm the audio keeps playing. Check tone prompts and volume behavior on the physical radio.
 - [ ] **Simplex, split and repeater operation.** Verify RX/TX frequencies and CAN against a real M17 repeater or another implementation, and compare uplink and downlink audio.
 - [ ] **RF and sustained operation.** Measure deviation, occupied bandwidth, receive sensitivity, frequency error, thermal behavior at each power preset and recovery after faded or dropped frames.
-- [ ] **Panel usability and regression.** Walk through setup and restart on the real keypad. Verify labels, accessibility text, edits and mode changes, then smoke-test ordinary FM, DMR and NXDN.
+- [ ] **Mode and power-cycle persistence.** From a memory channel, open Quick Settings and cycle **4 Mode** through FM, DMR, NXDN and M17. Save M17 callsign, destination, CAN and CAN RX check, then turn the radio off and back on. Confirm the setup, mode and frequency before smoke-testing FM, DMR and NXDN.
 - [ ] **Build and recovery.** Keep reproducible checksums, document the flash and rollback path, and validate calibration after flashing new candidates.
 
 ## Host-only quick start
