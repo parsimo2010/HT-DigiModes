@@ -18,7 +18,7 @@ mkdir -- "$dest"
 mkdir "$dest/codec-objects"
 git -C "$upstream" worktree add --detach "$dest/src" bac4b209cd8ade5de3040ed7df11753b9e0ceacc
 patches=()
-for patch in frame-test ptt-test rx-test rx-budget rx-clock rx-tap rx-matched voice voice-recovery menus operating-controls startup-settings; do
+for patch in frame-test ptt-test rx-test rx-budget rx-clock rx-tap rx-matched voice voice-recovery menus operating-controls startup-settings reflector-rx; do
     patches+=("$lab/firmware/radiofoundry/m17-$patch.patch")
 done
 git -C "$dest/src" -c user.name='HT DigiModes Lab' -c user.email='lab@localhost' am \
