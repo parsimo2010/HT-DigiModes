@@ -33,3 +33,15 @@ class M17FrameTests(unittest.TestCase):
             m17.stream_bits(bytes(5), 6, 0, bytes(16))
         with self.assertRaises(ValueError):
             m17.symbols([0] * 383)
+
+    def test_packet_frame_sync_and_bounds(self):
+        first = m17.packet_bits(bytes(range(25)), frame_number=31)
+        final = m17.packet_bits(bytes(range(25)))
+        self.assertEqual(first[:16], m17.bits(bytes.fromhex("75ff")))
+        self.assertEqual(len(first), 384)
+        self.assertNotEqual(first, final)
+        for size in (0, 26):
+            with self.assertRaises(ValueError):
+                m17.packet_bits(bytes(size))
+        with self.assertRaises(ValueError):
+            m17.packet_bits(bytes(25), frame_number=32)

@@ -54,6 +54,11 @@ def burst_symbols(source, destination, preamble_ms=40, voice=None, *, can=0):
 
 def discriminator(source, destination, rate, preamble_ms=40, voice=None, *, can=0):
     """RRC-shaped deviation in Hz, with short zero-deviation guards."""
+    return shape_symbols(burst_symbols(source, destination, preamble_ms, voice, can=can), rate)
+
+
+def shape_symbols(symbols, rate):
+    """Pulse-shape an in-memory M17 reference burst for host analysis."""
     import numpy as np
 
     if rate < SYMBOL_RATE or rate % SYMBOL_RATE:
@@ -76,7 +81,7 @@ def discriminator(source, destination, rate, preamble_ms=40, voice=None, *, can=
     taps *= sps / taps.sum()
     # Polyphase pulse shaping avoids a dense 960 ksample/s convolution.
     from scipy.signal import upfirdn
-    deviation = upfirdn(taps, np.asarray(burst_symbols(source, destination, preamble_ms, voice, can=can), dtype=float), up=sps)
+    deviation = upfirdn(taps, np.asarray(symbols, dtype=float), up=sps)
     return np.pad(800 * deviation, rate // 100)
 
 

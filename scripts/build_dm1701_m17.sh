@@ -6,6 +6,7 @@ umask 077
 
 if [[ $# != 1 || -z ${RADIOFOUNDRY:-} ]]; then
     echo "Set RADIOFOUNDRY, then run this script with a new private build directory." >&2
+    echo "Set M17_CANDIDATE=1 to build the local test candidate instead of v0.1.3." >&2
     exit 2
 fi
 lab=$(cd "$(dirname "$0")/.." && pwd)
@@ -28,6 +29,12 @@ policy="$lab/firmware/radiofoundry/m17-receive-policy.patch"
 git -C "$dest/src" apply "$policy"
 policy_sha=$(sha256sum -- "$policy")
 build_id=${policy_sha:0:8}
+if [[ ${M17_CANDIDATE:-0} == 1 ]]; then
+    candidate="$lab/firmware/radiofoundry/m17-test-candidate.patch"
+    git -C "$dest/src" apply "$candidate"
+    candidate_sha=$(sha256sum -- "$candidate")
+    build_id=${candidate_sha:0:8}
+fi
 git clone --quiet "${M17_CODEC_SOURCE:-https://github.com/M17-Project/Codec2-mod.git}" "$dest/mincodec"
 git -C "$dest/mincodec" -c advice.detachedHead=false checkout --quiet "$codec_revision"
 (

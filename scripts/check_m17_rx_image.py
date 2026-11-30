@@ -150,12 +150,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
     parser.add_argument("elf", type=Path)
-    parser.add_argument("--pcm", action="store_true", help="also exercise and profile the 8 kHz DSP path")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pcm", action="store_true", help="also exercise and profile the 8 kHz DSP path")
+    mode.add_argument("--pcm-only", action="store_true",
+                      help="profile the real 8 kHz entry points when LTO inlines the direct symbol wrapper")
     args = parser.parse_args()
-    for inverted in (False, True):
-        data = emulated_payload(args.image, args.elf, inverted)
-        print(f"ARM {'inverted' if inverted else 'normal'}: 6 frames, SHA-256 {hashlib.sha256(data).hexdigest()}")
-    if args.pcm:
+    if not args.pcm_only:
+        for inverted in (False, True):
+            data = emulated_payload(args.image, args.elf, inverted)
+            print(f"ARM {'inverted' if inverted else 'normal'}: 6 frames, SHA-256 {hashlib.sha256(data).hexdigest()}")
+    if args.pcm or args.pcm_only:
         emulated_pcm(args.image, args.elf)
 
 

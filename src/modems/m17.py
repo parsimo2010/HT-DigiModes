@@ -25,11 +25,11 @@ def crc16(data):
     return crc
 
 
-def convolutional(data, puncture):
+def convolutional(data, puncture, *, bit_count=None):
     """Convolutional encoding with four terminating zeros and periodic puncturing."""
     state = 0
     encoded = []
-    for bit in chain(bits(data), (0, 0, 0, 0)):
+    for bit in chain(bits(data)[:bit_count], (0, 0, 0, 0)):
         state = ((state << 1) | bit) & 31
         for taps in (0x19, 0x17):
             encoded.append(bin(state & taps).count("1") % 2)
@@ -76,6 +76,18 @@ def stream_bits(link_fragment, fragment_index, number, payload):
         protected.extend(golay24(word).to_bytes(3, "big"))
     stream = number.to_bytes(2, "big") + payload
     return channel_frame(0xff5d, bits(protected) + convolutional(stream, [1] * 11 + [0]))
+
+
+def packet_bits(payload, *, frame_number=None):
+    """Encode a numbered 25-byte chunk, or a final chunk with its valid length."""
+    final = frame_number is None
+    if (final and not 1 <= len(payload) <= 25) or (
+        not final and (len(payload) != 25 or not 0 <= frame_number <= 31)
+    ):
+        raise ValueError("invalid M17 packet chunk or frame counter")
+    meta = 0x80 | (len(payload) << 2) if final else frame_number << 2
+    body = payload.ljust(25, b"\0") + bytes([meta])
+    return channel_frame(0x75ff, convolutional(body, [1] * 7 + [0], bit_count=206))
 
 
 def symbols(frame_bits):
