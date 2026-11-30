@@ -1,0 +1,508 @@
+diff --git a/core/m17/m17_config.h b/core/m17/m17_config.h
+index 59340823..85977536 100644
+--- a/core/m17/m17_config.h
++++ b/core/m17/m17_config.h
+@@ -14,8 +14,13 @@ typedef struct {
+ 	uint8_t can;
+ 	uint8_t rx_check;
+ 	uint8_t vox;			// opt-in for M17, separate from FM VOX
++	uint8_t reserved0;		// occupied by settings_t tail padding before hear_all
++	uint8_t hear_all;		// 1 bypasses destination filtering only
++	uint8_t reserved1[3];		// keep the next settings field aligned without implicit padding
+ } m17_config_t;
+ 
++static inline bool m17_hear_all(const m17_config_t *cfg) { return cfg->hear_all == 1u; }
++
+ // Strict Base40 input. Lowercase is normalized; unsupported characters and all-space input are rejected.
+ bool m17_address_encode(const char *text, uint8_t addr[M17_ADDR_BYTES]);
+ bool m17_address_decode(const uint8_t addr[M17_ADDR_BYTES], char text[M17_CALL_MAX + 1]);
+diff --git a/core/m17/m17_frame.c b/core/m17/m17_frame.c
+index 2295834b..58d50d4d 100644
+--- a/core/m17/m17_frame.c
++++ b/core/m17/m17_frame.c
+@@ -180,23 +180,35 @@ static bool gateway_destination(const uint8_t addr[M17_ADDR_BYTES])
+ 	if (memcmp(addr, all, M17_ADDR_BYTES) == 0 || memcmp(addr, echo, M17_ADDR_BYTES) == 0 ||
+ 	    memcmp(addr, info, M17_ADDR_BYTES) == 0)
+ 		return true;
+-	// Legacy reflector downlinks can keep their shared destination: "M17-XXX M".
++	// Recognize public reflector modules without treating arbitrary callsigns as groups.
+ 	char dest[M17_CALL_MAX + 1];
+-	if (!m17_address_decode(addr, dest) || strlen(dest) != M17_CALL_MAX ||
+-	    memcmp(dest, "M17-", 4) != 0 || dest[7] != ' ' || dest[8] < 'A' || dest[8] > 'Z')
++	if (!m17_address_decode(addr, dest))
+ 		return false;
+-	for (unsigned i = 4; i < 7; i++)
+-		if (!(dest[i] >= 'A' && dest[i] <= 'Z') && !(dest[i] >= '0' && dest[i] <= '9'))
++	const char *id;
++	if (strncmp(dest, "M17-", 4) == 0 || strncmp(dest, "XLX-", 4) == 0)
++		id = dest + 4;
++	else if (strncmp(dest, "URF", 3) == 0)
++		id = dest + 3;
++	else
++		return false;
++	for (unsigned i = 0; i < 3; i++) {
++		char c = *id++;
++		if (!(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9'))
+ 			return false;
+-	return true;
++	}
++	if (*id++ != ' ')
++		return false;
++	if (*id == ' ')			// URF names are one character shorter and may be padded
++		id++;
++	return *id >= 'A' && *id <= 'Z' && id[1] == '\0';
+ }
+ 
+ bool m17_link_matches(const m17_config_t *cfg, const uint8_t link[30])
+ {
+ 	unsigned can = ((link[12] & 7u) << 1) | (link[13] >> 7);
+-	return (!cfg->rx_check || can == (cfg->can & M17_CAN_MAX)) &&
+-	       (memcmp(link, broadcast, M17_ADDR_BYTES) == 0 ||
+-		(memcmp(cfg->source, unset, M17_ADDR_BYTES) != 0 && memcmp(link, cfg->source, M17_ADDR_BYTES) == 0) ||
+-		gateway_destination(link));
++	if ((cfg->rx_check && can != (cfg->can & M17_CAN_MAX)) || memcmp(link, unset, M17_ADDR_BYTES) == 0)
++		return false;
++	return m17_hear_all(cfg) || memcmp(link, broadcast, M17_ADDR_BYTES) == 0 ||
++	       memcmp(link, cfg->source, M17_ADDR_BYTES) == 0 || gateway_destination(link);
+ }
+ #endif
+diff --git a/core/settings/settings.c b/core/settings/settings.c
+index 7aaa0f08..5768b841 100644
+--- a/core/settings/settings.c
++++ b/core/settings/settings.c
+@@ -28,7 +28,8 @@ _Static_assert(SETTINGS_PAGES <= SETTINGS_PAGES_MAX, "settings_t outgrew its pag
+ _Static_assert(sizeof(settings_t) % 4 == 0, "settings_t has tail padding");
+ _Static_assert(offsetof(settings_t, dual_b) == SETTINGS_PAGE_BYTES, "page 1 starts at its first field");
+ _Static_assert(offsetof(settings_t, ref_trim_ppb) % 2 == 0, "ref_trim_ppb is aligned");
+-_Static_assert(sizeof(settings_t) == 428, "settings_t changed size: update docs/spec/settings-store.md 3 and this");
++_Static_assert(sizeof(settings_t) == 432, "settings_t changed size: update docs/spec/settings-store.md 3 and this");
++_Static_assert(offsetof(settings_t, m17.hear_all) == 428, "M17 Hear all must be after preexisting settings records");
+ 
+ static settings_t live;			// under the quick lock
+ static settings_t saved;		// what the newest record holds (or the defaults)
+diff --git a/core/settings/settings.h b/core/settings/settings.h
+index e05081e2..c5b9965f 100644
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -258,7 +258,7 @@ typedef struct {
+ 	// DMR AES: the end of the MI positions reserved for our overs (dmrAesSeq_t, dmr-voice.md 5.1; appended: an older
+ 	// record reads 0, no position yet). A restart starts here, past every position sent
+ 	uint32_t aes_mi_res;
+-	m17_config_t m17;		// appended: older settings start with no callsign, broadcast, CAN 0, RX check off
++	m17_config_t m17;		// appended: older settings start with no callsign, broadcast, CAN 0, RX check and Hear all off
+ } settings_t;
+ 
+ // Pages: settings_t is stored as records of SETTINGS_PAGE_BYTES each (settings-store.md 2.1). Only the pages its size
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 3046abad..8294a26e 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -322,6 +322,11 @@ msgctxt "LOCK_HINT_HOLD_BACK"
+ msgid "{Keys locked: hold Back to unlock|Locked: hold Back to unlock}"
+ msgstr "{Teclas bloq.: mantener Atrás para abrir|Bloq.: mantener Atrás para abrir}"
+ 
++#: core/ui/ui_app.c
++msgctxt "M17_SETTINGS_RAM_ONLY"
++msgid "Changes won't survive power off"
++msgstr "Los cambios se pierden al apagar"
++
+ #: core/ui/ui_app.c
+ msgctxt "CHAN_TOAST_VFO_SAVES_ITSELF"
+ msgid "VFO settings save automatically"
+@@ -2207,6 +2212,11 @@ msgctxt "TEXT_HINT_SEND"
+ msgid "{Back delete  # ABC/123/abc  OK send|Back del  # mode  OK}"
+ msgstr "{Atrás borrar  # ABC/123/abc  OK enviar|Atrás borr.  # modo  OK}"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_SETUP_RAM_ONLY"
++msgid "Changes won't survive power off"
++msgstr "Los cambios se pierden al apagar"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_BAD_ADDRESS"
+ msgid "Use A-Z, 0-9, space, - / ."
+@@ -2217,6 +2227,11 @@ msgctxt "M17_LABEL_RX_CHECK"
+ msgid "CAN RX check"
+ msgstr "Filtro CAN RX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_LABEL_HEAR_ALL"
++msgid "Hear all"
++msgstr "Oír todo"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_VALUE_UNSET"
+ msgid "Not set"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index b78adef7..fc461ea5 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -322,6 +322,11 @@ msgctxt "LOCK_HINT_HOLD_BACK"
+ msgid "{Keys locked: hold Back to unlock|Locked: hold Back to unlock}"
+ msgstr "{Verrou : mtn Retour|Verrou : mtn Retour}"
+ 
++#: core/ui/ui_app.c
++msgctxt "M17_SETTINGS_RAM_ONLY"
++msgid "Changes won't survive power off"
++msgstr "Modifications perdues à l'arrêt"
++
+ #: core/ui/ui_app.c
+ msgctxt "CHAN_TOAST_VFO_SAVES_ITSELF"
+ msgid "VFO settings save automatically"
+@@ -2207,6 +2212,11 @@ msgctxt "TEXT_HINT_SEND"
+ msgid "{Back delete  # ABC/123/abc  OK send|Back del  # mode  OK}"
+ msgstr "{Retour effacer  # ABC/123/abc  OK envoyer|Retour eff  # mode  OK}"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_SETUP_RAM_ONLY"
++msgid "Changes won't survive power off"
++msgstr "Modifications perdues à l'arrêt"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_BAD_ADDRESS"
+ msgid "Use A-Z, 0-9, space, - / ."
+@@ -2217,6 +2227,11 @@ msgctxt "M17_LABEL_RX_CHECK"
+ msgid "CAN RX check"
+ msgstr "Filtre CAN RX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_LABEL_HEAR_ALL"
++msgid "Hear all"
++msgstr "Tout écouter"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_VALUE_UNSET"
+ msgid "Not set"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index f81418f3..d2b46e94 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -322,6 +322,11 @@ msgctxt "LOCK_HINT_HOLD_BACK"
+ msgid "{Keys locked: hold Back to unlock|Locked: hold Back to unlock}"
+ msgstr "{Tasti bloccati: tieni Indietro per sbloccare|Blocco: tieni Indietro per sbloccare}"
+ 
++#: core/ui/ui_app.c
++msgctxt "M17_SETTINGS_RAM_ONLY"
++msgid "Changes won't survive power off"
++msgstr "Modifiche perse allo spegnimento"
++
+ #: core/ui/ui_app.c
+ msgctxt "CHAN_TOAST_VFO_SAVES_ITSELF"
+ msgid "VFO settings save automatically"
+@@ -2207,6 +2212,11 @@ msgctxt "TEXT_HINT_SEND"
+ msgid "{Back delete  # ABC/123/abc  OK send|Back del  # mode  OK}"
+ msgstr "{Indietro canc.  # ABC/123/abc  OK invia|Indietro canc  # modo  OK}"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_SETUP_RAM_ONLY"
++msgid "Changes won't survive power off"
++msgstr "Modifiche perse allo spegnimento"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_BAD_ADDRESS"
+ msgid "Use A-Z, 0-9, space, - / ."
+@@ -2217,6 +2227,11 @@ msgctxt "M17_LABEL_RX_CHECK"
+ msgid "CAN RX check"
+ msgstr "Filtro CAN RX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_LABEL_HEAR_ALL"
++msgid "Hear all"
++msgstr "Ascolta tutto"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_VALUE_UNSET"
+ msgid "Not set"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index ebba4c86..39bd7adb 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -324,6 +324,11 @@ msgctxt "LOCK_HINT_HOLD_BACK"
+ msgid "{Keys locked: hold Back to unlock|Locked: hold Back to unlock}"
+ msgstr "{按键已锁：长按返回解锁|已锁：长按返回解锁}"
+ 
++#: core/ui/ui_app.c
++msgctxt "M17_SETTINGS_RAM_ONLY"
++msgid "Changes won't survive power off"
++msgstr "关机后不保存更改"
++
+ #: core/ui/ui_app.c
+ msgctxt "CHAN_TOAST_VFO_SAVES_ITSELF"
+ msgid "VFO settings save automatically"
+@@ -2209,6 +2214,11 @@ msgctxt "TEXT_HINT_SEND"
+ msgid "{Back delete  # ABC/123/abc  OK send|Back del  # mode  OK}"
+ msgstr "{返回 删除  # ABC/123/abc  OK 发送|返回 删  # 模式  OK}"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_SETUP_RAM_ONLY"
++msgid "Changes won't survive power off"
++msgstr "关机后不保存更改"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_BAD_ADDRESS"
+ msgid "Use A-Z, 0-9, space, - / ."
+@@ -2219,6 +2229,11 @@ msgctxt "M17_LABEL_RX_CHECK"
+ msgid "CAN RX check"
+ msgstr "接收 CAN 检查"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_LABEL_HEAR_ALL"
++msgid "Hear all"
++msgstr "全接收"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_VALUE_UNSET"
+ msgid "Not set"
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 43ced43f..9f7d4489 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -2435,7 +2435,7 @@ static const ui_scr_def_t m17_addr_screen = {
+ 	.name = "m17-address", .key = text_key_fn, .enter = text_enter, .draw = text_draw,
+ };
+ 
+-enum { M17_CS, M17_DST, M17_CAN, M17_CHECK, M17_ROWS };
++enum { M17_CS, M17_DST, M17_CAN, M17_CHECK, M17_HEAR_ALL, M17_ROWS };
+ static bool m17_can_edit;
+ static uint8_t m17_can_pending;
+ static void m17_setup_enter(void) { m17_can_edit = false; }
+@@ -2444,7 +2444,7 @@ static uint16_t m17_setup_count(void) { return M17_ROWS; }
+ static void m17_setup_item(uint16_t i, ui_item_t *it)
+ {
+ 	static const tr_id_t labels[] = { TRN(TEXT_TITLE_CALLSIGN, "Callsign"), TRN(M17_LABEL_DEST, "Destination"),
+-		TRX(M17_LABEL_CAN, "CAN"), TRN(M17_LABEL_RX_CHECK, "CAN RX check") };
++		TRX(M17_LABEL_CAN, "CAN"), TRN(M17_LABEL_RX_CHECK, "CAN RX check"), TRN(M17_LABEL_HEAR_ALL, "Hear all") };
+ 	m17_config_t cfg;
+ 	char addr[M17_CALL_MAX + 1];
+ 	settings_m17_read(&cfg);
+@@ -2459,7 +2459,8 @@ static void m17_setup_item(uint16_t i, ui_item_t *it)
+ 		if (m17_can_edit)
+ 			it->flags |= UI_ITEM_EDIT;
+ 	} else {
+-		sb_str(&b, cfg.rx_check ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
++		bool on = i == M17_CHECK ? cfg.rx_check != 0 : m17_hear_all(&cfg);
++		sb_str(&b, on ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
+ 	}
+ }
+ 
+@@ -2475,7 +2476,10 @@ static void m17_setup_select(uint16_t i, bool hold)
+ 		m17_can_edit = true;
+ 	} else {
+ 		settings_t *st = settings_begin();
+-		st->m17.rx_check = !st->m17.rx_check;
++		if (i == M17_CHECK)
++			st->m17.rx_check = !st->m17.rx_check;
++		else
++			st->m17.hear_all = !m17_hear_all(&st->m17);
+ 		m17_settings_end();
+ 	}
+ 	ui_dirty();
+diff --git a/docs/spec/settings-store.md b/docs/spec/settings-store.md
+index 20e11bab..8b9b6c69 100644
+--- a/docs/spec/settings-store.md
++++ b/docs/spec/settings-store.md
+@@ -76,7 +76,7 @@ so with two pages a sector is erased once every 64 saves.
+ ### 2.1 Pages
+ 
+ `settings_t` is longer than one slot's payload, so it is stored as pages: page k holds bytes `236 * k` on.
+-`SETTINGS_PAGES` is the number its size needs (2 now, 428 bytes); the page field allows 16 (3776 bytes). Each page is
++`SETTINGS_PAGES` is the number its size needs (2 now, 432 bytes); the page field allows 16 (3776 bytes). Each page is
+ a record with its own length, so `settings_t` grows by appending fields, and a short page fills the fields it has.
+ 
+ | Rule | Why |
+@@ -158,9 +158,7 @@ callsign. The own DMR ID is always the codeplug's.
+ | APRS-IS client | `aprsis_ip` (the server's IPv4 address, 0 = off; appended for tcp), `aprsis_port` (0 = 14580; in the old `reserved5`), `aprsis_range_km` (the filter `m/<km>`, 0 = none; in the old `reserved3`) (`tcp-services.md` 7) |
+ | control station | `net_link_ip` (the radio's fixed link address, 0 = 192.168.10.1; in force with `net_flags` bit 2), 0 = off, the link by DMR ID (appended for dispatch after `aprsis_ip`, `usb-network.md` 5.4) |
+ | SNMP agent | `snmp_read_hash snmp_write_hash` (FNV-1a hashes of the communities, 0 = "public" / none; appended for snmp after `net_link_ip`), `snmp_rf_manager[3]` (the RF manager's DMR ID, little endian, 0 = none; in the old `reserved2[3]`), `snmp_flags` (in the old `reserved4`), `snmp_rf_gap_s` (0 = 60; in the APRS block's old `reserved7`); all zero = the defaults (`snmp.md` 6) |
+-| M17 | Page 1, appended after `aes_mi_res`: six-byte Base40 source (zero: no callsign, RX only), six-byte transmit destination (zero: broadcast), four-bit CAN, an RX CAN check flag and an M17-only VOX enable. These setting bytes default to zero. FM VOX cannot enable M17 VOX. Kept independently of the codeplug and DMR ID. VFO mode value 4 is M17; a build without it uses its default VFO mode. |
+-
+-M17 normal receive accepts broadcasts, calls addressed to the configured local callsign, shared legacy reflector module destinations such as `M17-M17 Z`, and the gateway destinations `ECHO` and `INFO`. Some gateways send the literal Base40 address `ALL` instead of the all-ones broadcast address. Accept it on receive, but send the standard address for a broadcast. The transmit destination does not affect receive. All accepted destinations still respect the optional RX CAN check. Plain Codec2 3200 streams with supported META types can play without displaying or interpreting the metadata.
++| M17 | Page 1, appended after `aes_mi_res`: six-byte Base40 source (zero: no callsign, RX only), six-byte transmit destination (zero: broadcast), four-bit CAN, an RX CAN check flag and an M17-only VOX enable. Hear all is appended at offset 428, after the previous record and its padding. One enables it, zero is the default, including on upgrade. Kept independently of the codeplug and DMR ID. VFO mode value 4 is M17; a build without it uses its default VFO mode. |
+ | dual watch | `ui_flags` bit 7 (0x80) is talk back (Settings > Talk > Dual watch talk back; off = the bit clear, as in a record from before). Page 1: `dual_b`, the last B: 0 none, 1..1024 a codeplug channel number, 1025 the first VFO, 1026 the second. The UI looks the channel number up again at power-on, in A's zone first, then in the first zone that holds it; if it is gone, the picker opens ([dual-watch.md](../ux/dual-watch.md) 5). `dual_state` bit 0 (`SETTINGS_DUAL_ON`) says the watch was on: the UI starts it again at power-on, with `dual_b` as the channel that wasn't selected and bit 1 (`SETTINGS_DUAL_B_SEL`) set when B was the selected one |
+ | second VFO | Page 1: `vfo_index` (the VFO in use at power off, 0 or 1) and `vfo2_rx_hz` (0 = never set), `vfo2_tx_hz`, `vfo2_talk` (the DMR talk target: ID in bits 0-23, bit 31 private call), tone values and types, `vfo2_mode`, `vfo2_bw`, `vfo2_power` (`SETTINGS_UNSET8` = default), `vfo2_cc`, `vfo2_ts`: the first VFO's fields, unpacked. Dual watch gives each channel its own VFO ([radio-features.md](radio-features.md) 2.1). A record without page 1 reads as the first VFO in use and no second VFO frequency |
+ | dual watch wait | Page 1: `rs_dual_delay`, `radio_settings_t.dual_delay_ms` as n - 1 steps of 100 ms (1 = no wait, 11 = 1 s); 0 (never set, or no page 1) = the default, 1 s. Settings > Talk > Dual watch delay |
+@@ -188,6 +186,12 @@ fields that hold small numbers (`hotspot_allowed`, `usb_mode`) still have free u
+ `accent` bits 6-7 are free); `vfo_power` does not (its "not set" is 0xFF). New settings are appended to page 1 as
+ plain fields; a page 2 follows when page 1 is full (2.1).
+ 
++M17 normal receive accepts standard broadcast, the literal Base40 broadcast alias `ALL`, the local callsign,
++`ECHO` and `INFO`, and modules of the `M17-XXX`, `XLX-XXX`, and `URFXXX` reflector families.
++The transmit destination is separate. The **Hear all** setting accepts any nonzero destination, including other
++stations' directed calls, but still honors **CAN RX check**. Holding monitor continues to bypass both address and CAN
++checks. Neither control bypasses frame, CRC or voice-format checks.
++
+ ### 3.0 Who writes, and storage jobs
+ 
+ The settings are written through `settings_save` (debounced, written by `settings_poll` on the housekeeping task in
+diff --git a/tests/host/m17RxTest.c b/tests/host/m17RxTest.c
+index 19d89b03..771971a8 100644
+--- a/tests/host/m17RxTest.c
++++ b/tests/host/m17RxTest.c
+@@ -87,46 +87,65 @@ static bool symbols(bool invert)
+ #if CONFIG_M17_VOICE
+ static bool voice_addresses(void)
+ {
++	enum { MONITOR = 1, HEAR_ALL = 2 };
+ 	static const struct {
+-		const char *dest; // NULL is a broadcast
+-		uint8_t type, rx_check, can;
+-		bool monitor, accept;
++		const char *dest; // NULL is broadcast, "" is the reserved zero address
++		uint8_t type, rx_check, can, listen;
++		bool accept;
+ 	} cases[] = {
+-		{ "M17-M17 Z", 5, 0, 0, false, true },
+-		{ "M17-A12 B", 5, 1, 7, false, true },
+-		{ "M17-M17 Z", 5, 1, 0, false, false },
+-		{ "M17-M17 Z", 5, 1, 0, true,  true },
+-		{ "ECHO",      5, 0, 0, false, true },
+-		{ "ECHO",   0x45, 1, 7, false, true }, // plaintext, extended callsign META
+-		{ "ECHO",      5, 1, 0, false, false },
+-		{ "ECHO",   0x45, 1, 0, true,  true },
+-		{ "INFO",   0x05, 0, 0, false, true },
+-		{ "UNLINK",    5, 0, 0, false, false },
+-		{ "ECHO",   0x4d, 0, 0, true,  false }, // scrambled voice is still unsupported
+-		{ "ECHO",   0x65, 0, 0, true,  false }, // reserved META type
+-		{ NULL,     0x45, 0, 0, false, true },
+-		{ "ALL",       5, 0, 0, false, true }, // Base40 literal from the WPSD RF downlink
+-		{ "ALL",    0x45, 1, 7, false, true },
+-		{ "ALL",       5, 1, 0, false, false },
+-		{ "ALL",       5, 1, 0, true,  true },
+-		{ NULL,        5, 1, 7, false, true },
+-		{ "AB2CDE",    5, 0, 0, false, true },
+-		{ "AB3CDE",    5, 0, 0, false, false },
+-		{ "AB3CDE", 0x45, 0, 0, false, false },
+-		{ "AB3CDE",    5, 0, 0, true,  true },
+-		{ "M17-M17",   5, 0, 0, false, false },
+-		{ "M17-M17 1", 5, 0, 0, false, false },
+-		{ "M17-M1/ Z", 5, 0, 0, false, false },
+-		{ "M17-M17 Z", 7, 0, 0, true,  false }, // unsupported Codec2 1600 voice + data
++		{ "M17-M17 Z", 5, 0, 0, 0, true },
++		{ "M17-A12 B", 5, 1, 7, 0, true },
++		{ "XLX-123 C", 5, 0, 0, 0, true },
++		{ "URF9AB  D", 5, 1, 7, 0, true },
++		{ "URF9AB D",  5, 0, 0, 0, true },
++		{ "M17-M17 Z", 5, 1, 0, 0, false },
++		{ "M17-M17 Z", 5, 1, 0, MONITOR, true },
++		{ "ECHO",      5, 0, 0, 0, true },
++		{ "ECHO",   0x45, 1, 7, 0, true }, // plaintext, extended callsign META
++		{ "ECHO",      5, 1, 0, 0, false },
++		{ "ECHO",   0x45, 1, 0, MONITOR, true },
++		{ "INFO",   0x05, 0, 0, 0, true },
++		{ "UNLINK",    5, 0, 0, 0, false },
++		{ "ECHO",   0x4d, 0, 0, MONITOR, false }, // scrambled voice is still unsupported
++		{ "ECHO",   0x65, 0, 0, MONITOR, false }, // reserved META type
++		{ NULL,     0x45, 0, 0, 0, true },
++		{ "ALL",       5, 0, 0, 0, true }, // Base40 literal from the WPSD RF downlink
++		{ "ALL",    0x45, 1, 7, 0, true },
++		{ "ALL",       5, 1, 0, 0, false },
++		{ "ALL",       5, 1, 0, MONITOR, true },
++		{ NULL,        5, 1, 7, 0, true },
++		{ "AB2CDE",    5, 0, 0, 0, true },
++		{ "AB3CDE",    5, 0, 0, 0, false },
++		{ "AB3CDE", 0x45, 0, 0, 0, false },
++		{ "AB3CDE",    5, 0, 0, MONITOR, true },
++		{ "AB3CDE",    5, 0, 0, HEAR_ALL, true },
++		{ "AB3CDE",    5, 1, 7, HEAR_ALL, true },
++		{ "AB3CDE",    5, 1, 0, HEAR_ALL, false },
++		{ "AB3CDE",    5, 1, 0, MONITOR,  true },
++		{ "AB3CDE", 0x0d, 0, 0, HEAR_ALL, false }, // not an encryption bypass
++		{ "CUSTOM",    5, 0, 0, HEAR_ALL, true },
++		{ "CUSTOM",    5, 0, 0, 0,        false },
++		{ "",          5, 0, 0, HEAR_ALL, false },
++		{ "M17-M17",   5, 0, 0, 0, false },
++		{ "M17-M17 1", 5, 0, 0, 0, false },
++		{ "M17-M1/ Z", 5, 0, 0, 0, false },
++		{ "XLX-12 C",  5, 0, 0, 0, false },
++		{ "URF9AB  4", 5, 0, 0, 0, false },
++		{ "PARROT",    5, 0, 0, 0, false },
++		{ "M17-M17 Z", 7, 0, 0, MONITOR, false }, // unsupported Codec2 1600 voice + data
+ 	};
+ 	for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+ 		m17_config_t tx = { .can = 7 };
+-		m17_rx_t rx = { .config = { .can = cases[i].can, .rx_check = cases[i].rx_check },
+-				.monitor = cases[i].monitor };
++		m17_rx_t rx = { .config = { .can = cases[i].can, .rx_check = cases[i].rx_check,
++					    .hear_all = (cases[i].listen & HEAR_ALL) != 0 },
++				.monitor = (cases[i].listen & MONITOR) != 0 };
+ 		uint8_t link[30], frame[48], payload[16] = {0};
+ 		if (!m17_address_encode("AB1CDE", tx.source) || !m17_address_encode("AB2CDE", rx.config.source) ||
+-		    (cases[i].dest && !m17_address_encode(cases[i].dest, tx.dest)) || !m17_link_make(&tx, false, link))
++		    (cases[i].dest && *cases[i].dest && !m17_address_encode(cases[i].dest, tx.dest)) ||
++		    !m17_link_make(&tx, false, link))
+ 			return false;
++		if (cases[i].dest && !*cases[i].dest)
++			memset(link, 0, M17_ADDR_BYTES);
+ 		link[13] = (link[13] & 0x80) | cases[i].type;
+ 		if ((cases[i].type & 0x60) == 0x40)
+ 			memcpy(link + 14, rx.config.source, M17_ADDR_BYTES);
+@@ -143,7 +162,7 @@ static bool voice_addresses(void)
+ 			return false;
+ 		}
+ 	}
+-	printf("M17 voice RX: %zu address, CAN, monitor and format cases passed\n", sizeof(cases) / sizeof(*cases));
++	printf("M17 voice RX: %zu address, CAN, Hear all, monitor and format cases passed\n", sizeof(cases) / sizeof(*cases));
+ 	return true;
+ }
+ #endif
+diff --git a/tests/host/settingsTest.c b/tests/host/settingsTest.c
+index 7e98a2e0..e9c1e580 100644
+--- a/tests/host/settingsTest.c
++++ b/tests/host/settingsTest.c
+@@ -931,7 +931,8 @@ static void test_settings_layout(void)
+ 		{ offsetof(settings_t, reserved11), 406 },
+ 		{ offsetof(settings_t, aes_mi_res), 408 },
+ 	};
+-	CHECK(sizeof(settings_t) == 428 && offsetof(settings_t, m17) == 412);
++	CHECK(sizeof(settings_t) == 432 && offsetof(settings_t, m17) == 412 &&
++	      offsetof(settings_t, m17.hear_all) == 428);
+ 	for (unsigned i = 0; i < sizeof(offs) / sizeof(offs[0]); i++) {
+ 		if (offs[i].got != offs[i].want) {
+ 			printf("FAIL settings_t field %u at %zu, layout 1 has it at %zu\n", i, offs[i].got, offs[i].want);
+@@ -1265,7 +1266,7 @@ static void test_settings_fallback(void)
+ 	CHECK(settings_init() == SETTINGS_DEFAULTS);
+ 	settings_t *w = settings_begin();
+ 	w->m17 = (m17_config_t){ .source = { 1, 2, 3, 4, 5, 6 }, .dest = { 6, 5, 4, 3, 2, 1 },
+-		.can = 13, .rx_check = 1, .vox = 1 };
++		.can = 13, .rx_check = 1, .vox = 1, .hear_all = 1 };
+ 	w->vfo_rx_hz = 425525000;
+ 	w->vfo_tx_hz = 425525000;
+ 	settings_set_vfo_mode_bw(w, RADIO_MODE_M17, RADIO_BW_12K5);
+@@ -1301,6 +1302,20 @@ static void test_settings_fallback(void)
+ 	CHECK(memcmp(&got, &expected, sizeof got) == 0);
+ 	CHECK(!storage_write(m.settings_fallback_addr - 1, foreign, 2));
+ 
++	// A v0.1.2 record ends at byte 428. Even nonzero old tail padding must not turn on Hear all.
++	settings_t old;
++	settings_defaults(&old);
++	old.m17.can = 5;
++	old.m17.rx_check = 1;
++	old.m17.reserved0 = 1;
++	sim_flash_create(FLASH_SIZE, &map);
++	put_record(&map, 0, 0, 1, SETTINGS_LAYOUT | (1u << SETTINGS_PAGE_SHIFT), 428u - SETTINGS_PAGE_BYTES,
++		   (const uint8_t *)&old + SETTINGS_PAGE_BYTES, true, true);
++	put_record(&map, 0, 1, 2, SETTINGS_LAYOUT, SETTINGS_PAGE_BYTES, &old, true, true);
++	boot();
++	settings_read(&got);
++	CHECK(got.m17.hear_all == 0 && got.m17.can == 5 && got.m17.rx_check == 1);
++
+ 	// If both areas hold unknown data, or the alternate ring cannot be read, do not program anything.
+ 	sim_flash_create(FLASH_SIZE, &m);
+ 	memcpy(&sim_flash_data[m.settings_addr], foreign, sizeof foreign);
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 093a12f3..46875317 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2379,6 +2379,12 @@ static const flow_t m17_flows[] = {
+ 	  "screen=m17-setup shows=2 shows=On", 8, false },
+ 	{ "M17 CAN cancel", "ok 7 up ok", "down down ok down back",
+ 	  "screen=m17-setup shows=0 hides=15", 5, false },
++	{ "M17 Hear all is off by default", "ok 7 up ok", "down down down down",
++	  "screen=m17-setup shows=Hear_all shows=Off hides=On", 4, false },
++	{ "M17 Hear all turns on separately from CAN RX check", "ok 7 up ok", "down down down down ok",
++	  "screen=m17-setup shows=Hear_all shows=On shows=Off", 5, false },
++	{ "M17 Hear all can return to normal filtering", "ok 7 up ok down down down down ok", "ok",
++	  "screen=m17-setup shows=Hear_all shows=Off hides=On", 1, false },
+ 	{ "M17 uses a single VFO after Mode reaches it", "vfokey dlmode:nxdn dualkey", "quick 4 back wait:1000",
+ 	  "screen=home dual=0 shows=M17", 3, false },
+ 	{ "M17 Quick Power changes the selected preset", "vfokey dlmode:m17", "quick 1 back",

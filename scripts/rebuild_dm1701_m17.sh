@@ -12,10 +12,16 @@ root=$(cd "$1" && pwd)
 radiofoundry="$root/radiofoundry"
 codec="$root/codec2-mod"
 build="$root/build"
-revision=$(sed -n 's/^RadioFoundry, patched //p' "$root/SOURCE-REVISIONS.txt")
+build_id=$(sed -n 's/^Build ID //p' "$root/SOURCE-REVISIONS.txt")
+if [[ -z $build_id ]]; then
+    revision=$(sed -n 's/^RadioFoundry, patched //p' "$root/SOURCE-REVISIONS.txt")
+    if [[ $revision =~ ^[[:xdigit:]]{40}$ ]]; then
+        build_id=${revision:0:8}
+    fi
+fi
 epoch=$(sed -n 's/^Source date epoch //p' "$root/SOURCE-REVISIONS.txt")
-if [[ ! $revision =~ ^[[:xdigit:]]{40}$ || ! $epoch =~ ^[0-9]+$ ]]; then
-    echo "Missing firmware revision or source date epoch in SOURCE-REVISIONS.txt." >&2
+if [[ ! $build_id =~ ^[[:xdigit:]]{8}$ || ! $epoch =~ ^[0-9]+$ ]]; then
+    echo "Missing firmware build ID or source date epoch in SOURCE-REVISIONS.txt." >&2
     exit 2
 fi
 
@@ -32,7 +38,7 @@ mkdir -p "$build/codec-objects"
 export SOURCE_DATE_EPOCH="$epoch"
 make -C "$radiofoundry" -j"${JOBS:-4}" BOARD=dm1701 BUILD="$build" \
     "RFOUNDRY_THIRD_PARTY=$radiofoundry/third_party" \
-    "RFOUNDRY_VERSION=${revision:0:8}" "RFOUNDRY_GIT_TIME=$SOURCE_DATE_EPOCH" RELEASE= \
+    "RFOUNDRY_VERSION=$build_id" "RFOUNDRY_GIT_TIME=$SOURCE_DATE_EPOCH" RELEASE= \
     BUILD_SOURCE=local BUILD_SOURCE_REPO=RadioFoundry/RadioFoundry \
     CONFIG_M17_FRAME_TEST=y CONFIG_M17_RX_TEST=y CONFIG_M17_VOICE=y CONFIG_AIR_RAW=y \
     CONFIG_USB_NETWORK=n CONFIG_APRS=n CONFIG_HOTSPOT=n CONFIG_DMR_TRUNK=n CONFIG_P25=n CONFIG_NXDN=y \

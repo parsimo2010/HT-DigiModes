@@ -1,6 +1,8 @@
 # DM-1701 M17 v0.1.2 gateway receive bugfix
 
-**Firmware `9f41cee7` is the combined reflector and echo receive fix.** On v0.1, the operator could send through the MMDVM hotspot on M17-M17 module Z. Incoming DroidStar audio and an ECHO reply both played only while holding SK1. The reflector dashboard showed the DroidStar destination as `M17-M17 Z`. It did not show the address, CAN, or TYPE on the hotspot's RF downlink. [v0.1.2 prerelease](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.2)
+**Historical build, superseded by [v0.1.3](dm1701-m17-rx-policy.md).** Use that release instead. The v0.1.2 source tag remains for reproduction.
+
+**Firmware `9f41cee7` added reflector and ECHO receive support.** On v0.1, the operator could send through the MMDVM hotspot on M17-M17 module Z. Incoming DroidStar audio and an ECHO reply both played only while holding SK1. The reflector dashboard showed the DroidStar destination as `M17-M17 Z`. It did not show the address, CAN, or TYPE on the hotspot's RF downlink. [v0.1.2 source tag](https://github.com/parsimo2010/HT-DigiModes/tree/v0.1.2)
 
 ## Diagnosis and fix
 
@@ -15,11 +17,11 @@ v0.1.2 accepts legacy reflector module destinations and the defined `ECHO` and `
 3. Clear transmit Destination back to `#ALL`. Start a new DroidStar **3200 Voice** transmission through M17-M17 module Z with SK1 already released. Confirm that the audio plays and mutes at the end.
 4. If using **CAN RX check On**, match the hotspot's **RF transmit CAN**. If SK1 is still required with CAN checking off, capture the hotspot's RF link setup header or save the transmitted destination, CAN and TYPE so the over-the-air difference can be isolated.
 
-**NOT RUN ON HARDWARE.** The previous symptoms were operator-reported on v0.1. No v0.1.2 install or RF test was performed in this session.
+**Later handset test:** The v0.1.2 operator reported a working ECHO reply but no normal receive from DroidStar through WPSD. The downlink captured during that test contained the literal Base40 `ALL` address, which v0.1.2 still rejected. [Capture and v0.1.3 fix](dm1701-m17-rx-policy.md)
 
 ## Build and verification
 
-Build with ARM GCC 14.2.1 and the pinned RadioFoundry checkout at `bac4b209cd8ade5de3040ed7df11753b9e0ceacc` with initialized submodules. Leave `STOCK_CSV` unset, or use `./rebuild.sh .` from the extracted corresponding source archive. No stock firmware, proprietary DMR/NXDN codec, or radio backup is included.
+Build from the v0.1.2 source tag with ARM GCC 14.2.1 and the pinned RadioFoundry checkout at `bac4b209cd8ade5de3040ed7df11753b9e0ceacc` with initialized submodules. Leave `STOCK_CSV` unset. No stock firmware, proprietary DMR/NXDN codec, or radio backup is included.
 
 ```bash
 export RADIOFOUNDRY="$HOME/ht-m17/RadioFoundry"

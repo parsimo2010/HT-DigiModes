@@ -1,6 +1,6 @@
 # Native Linux bench handoff
 
-**DM-1701 M17 v0.1.2 (`9f41cee7`) fixes normal receive for reflector module calls and hotspot ECHO replies.** The operator's installed v0.1 (`d34a98ab`) transmitted through the MMDVM hotspot, but DroidStar receive through M17-M17 Z and ECHO replies needed SK1. Host tests reproduced the rejection of both addresses and verified the fix. v0.1.2 has not been installed or tested over RF in this session. [Bugfix build and retest](dm1701-m17-gateway-rx.md) · [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
+**DM-1701 M17 v0.1.3 (`3f24247a`) is the operator-confirmed receive fix.** The over-the-air WPSD trace exposed a literal Base40 `ALL` where v0.1.2 expected the all-ones broadcast. The published image adds both encodings, more reflector families and a saved **Hear all** switch. The operator installed the exact image, confirmed the fix and reported an on-air contact. [Bugfix build and evidence](dm1701-m17-rx-policy.md) · [Operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki)
 
 ## Last RF-verified fallback — 1d27b1a3
 
@@ -8,9 +8,9 @@
 
 The matching private image is `rfoundry_dm1701_m17_voice_codec.bin` in the directory named in `current-voice-stage` under `$(cat "$KIT/radio/m17-trace-current")`. Its SHA-256 is `b33fc5cdc82a74ac9c8cae6b83a17490294bf0312fd9925359ed1e1c9001b477`. A fresh worktree reproduced it byte for byte. The same directory contains the loader preview, write log, calibration readback, voice counters and SDR recordings. The prior data RX and TX builds and the original stock recovery kit remain available privately. [Data receiver record](dm1701-m17-rx.md) · [Original transmitter record](dm1701-m17-first-rf.md).
 
-## Next session — confirm normal receive through the hotspot
+## Next session — verify the receive controls and remaining RF cases
 
-After installing [v0.1.2](dm1701-m17-gateway-rx.md), confirm Quick 4, power-cycle persistence and the expected hotspot frequency. Turn **CAN RX check Off**. Try the hotspot's **ECHO** service, then return transmit destination to `#ALL` and try a new Codec2 3200 voice over from DroidStar through M17-M17 Z. Leave SK1 released before each downlink begins. Then use [the README TODO list](../README.md#todo--m17-firmware-and-bench-verification) for the remaining checks, including matching and mismatched CAN, directed calls, power, timeout and VOX. M17 scan and dual watch still need implementation.
+Keep [v0.1.3](dm1701-m17-rx-policy.md) as the baseline. Use a new Codec2 3200 call for each check so the DM-1701 hears the opening header. Test **Hear all** with a call to a different station, check that **CAN RX check** still applies, and confirm both settings after power off and on. Test ECHO on the same release and confirm ordinary reception with the cable removed. If a downlink drops audio mid-call, compare stream rejections with the metadata changes in the private WPSD trace. Leave the known-good receive policy in place while addressing late entry. See [the README TODO list](../README.md#todo--m17-firmware-and-bench-verification) for the remaining checks.
 
 Revision 67eb376f is a first-menu fallback with a fixed M17 power and the legacy voice-duration cap. The earlier 1d27b1a3 image remains the fallback with independently recorded two-way voice and data. The v0.1 modem/reflector smoke test is operator-reported and not an equivalent measurement.
 

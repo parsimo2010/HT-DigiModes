@@ -1,8 +1,8 @@
 # DM-1701 M17 v0.1.1 reflector receive bugfix
 
-**Superseded by [v0.1.2](dm1701-m17-gateway-rx.md)**, which also fixes ECHO replies.
+**Historical build, superseded by [v0.1.3](dm1701-m17-rx-policy.md).** Use that release instead. The v0.1.1 source tag remains for reproduction.
 
-**Firmware `d74204fd` fixes a receive filter that rejected reflector-addressed M17 voice.** The operator reported that v0.1 transmitted through an MMDVM hotspot on M17-M17 module Z, but incoming DroidStar audio played only while SK1 was held. The reflector dashboard showed the DroidStar destination as `M17-M17 Z` and the handheld's outgoing destination as broadcast. That is network evidence, not a capture of the hotspot's RF header. [v0.1.1 prerelease](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.1)
+**Firmware `d74204fd` fixes a receive filter that rejected reflector-addressed M17 voice.** The operator reported that v0.1 transmitted through an MMDVM hotspot on M17-M17 module Z, but incoming DroidStar audio played only while SK1 was held. The reflector dashboard showed the DroidStar destination as `M17-M17 Z` and the handheld's outgoing destination as broadcast. That is network evidence, not a capture of the hotspot's RF header. [v0.1.1 source tag](https://github.com/parsimo2010/HT-DigiModes/tree/v0.1.1)
 
 ## Why SK1 made a difference
 
@@ -21,7 +21,7 @@ Normal receive now also accepts shared legacy destinations in the form `M17-XXX 
 
 ## Build and verification
 
-From this checkout, use ARM GCC 14.2.1, pinned RadioFoundry `bac4b209cd8ade5de3040ed7df11753b9e0ceacc` with initialized submodules, and the normal build script. Leave `STOCK_CSV` unset for the plain application. Alternatively, extract the complete source archive from the release and run `./rebuild.sh .` from that directory. No stock image or proprietary DMR/NXDN codec is included.
+From the v0.1.1 source tag, use ARM GCC 14.2.1, pinned RadioFoundry `bac4b209cd8ade5de3040ed7df11753b9e0ceacc` with initialized submodules, and that tag's build script. Leave `STOCK_CSV` unset for the plain application. No stock image or proprietary DMR/NXDN codec is included.
 
 ```bash
 export RADIOFOUNDRY="$HOME/ht-m17/RadioFoundry"

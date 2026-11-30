@@ -18,11 +18,16 @@ mkdir -- "$dest"
 mkdir "$dest/codec-objects"
 git -C "$upstream" worktree add --detach "$dest/src" bac4b209cd8ade5de3040ed7df11753b9e0ceacc
 patches=()
-for patch in frame-test ptt-test rx-test rx-budget rx-clock rx-tap rx-matched voice voice-recovery menus operating-controls startup-settings reflector-rx gateway-rx; do
+for patch in frame-test ptt-test rx-test rx-budget rx-clock rx-tap rx-matched voice voice-recovery menus operating-controls startup-settings reflector-rx gateway-rx wpsd-broadcast; do
     patches+=("$lab/firmware/radiofoundry/m17-$patch.patch")
 done
 git -C "$dest/src" -c user.name='HT DigiModes Lab' -c user.email='lab@localhost' am \
     --committer-date-is-author-date "${patches[@]}"
+# Keep the same build ID as the on-air-tested image, which was built before publication.
+policy="$lab/firmware/radiofoundry/m17-receive-policy.patch"
+git -C "$dest/src" apply "$policy"
+policy_sha=$(sha256sum -- "$policy")
+build_id=${policy_sha:0:8}
 git clone --quiet "${M17_CODEC_SOURCE:-https://github.com/M17-Project/Codec2-mod.git}" "$dest/mincodec"
 git -C "$dest/mincodec" -c advice.detachedHead=false checkout --quiet "$codec_revision"
 (
@@ -33,6 +38,8 @@ git -C "$dest/mincodec" -c advice.detachedHead=false checkout --quiet "$codec_re
 )
 export SOURCE_DATE_EPOCH=$(git -C "$dest/src" show -s --format=%ct HEAD)
 make -C "$dest/src" -j"${JOBS:-4}" BOARD=dm1701 BUILD="$dest/build" \
+    "RFOUNDRY_VERSION=$build_id" "RFOUNDRY_GIT_TIME=$SOURCE_DATE_EPOCH" RELEASE= \
+    BUILD_SOURCE=local BUILD_SOURCE_REPO=RadioFoundry/RadioFoundry \
     CONFIG_M17_FRAME_TEST=y CONFIG_M17_RX_TEST=y CONFIG_M17_VOICE=y CONFIG_AIR_RAW=y \
     CONFIG_USB_NETWORK=n CONFIG_APRS=n CONFIG_HOTSPOT=n CONFIG_DMR_TRUNK=n CONFIG_P25=n CONFIG_NXDN=y \
     CONFIG_BEEP=y CONFIG_AUDIO_PROBE=n 'OPT=-Os -frandom-seed=dm1701' \

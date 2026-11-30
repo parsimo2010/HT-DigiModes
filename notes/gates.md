@@ -51,3 +51,7 @@ The operator authorized the receive-tap image `7202cbfd`. Its verified applicati
 ## Standalone M17 on the DM-1701
 
 On 2026-11-29 revision `1d27b1a3` passed bidirectional voice and six-frame data testing on the operator’s radiated 425.525 MHz bench. The radio’s speaker and physical PTT were verified with the programming cable removed. All 976 application blocks were written, the factory calibration matched twice after reboot, and a clean build reproduced the private image. [Operating details and measurements](dm1701-m17-voice.md).
+
+## WPSD receive fix on the DM-1701
+
+The operator keyed the DroidStar test calls and authorized receive-only LibreSDR capture. The RF header showed the literal `ALL` address that the previous firmware rejected. The operator then installed the plain `3f24247a` application personally, confirmed the receive fix, and reported an on-air contact. This is not a new calibration readback or a full hardware regression. [v0.1.3 build and evidence](dm1701-m17-rx-policy.md)

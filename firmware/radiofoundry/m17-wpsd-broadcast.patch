@@ -1,0 +1,60 @@
+From 1b40602997fbd4aabf520b7106b4b8c4c09afd7d Mon Sep 17 00:00:00 2001
+From: HT DigiModes Lab <lab@localhost>
+Date: Sun, 29 Nov 2026 20:18:34 -0700
+Subject: [PATCH] Accept WPSD literal ALL as an M17 receive broadcast
+
+The hotspot downlink capture contains the Base40 address ALL (000000004ce1) instead of the all-ones broadcast. Keep outgoing broadcasts and optional CAN filtering unchanged.
+---
+ core/m17/m17_frame.c        | 6 +++++-
+ docs/spec/settings-store.md | 2 +-
+ tests/host/m17RxTest.c      | 4 ++++
+ 3 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/core/m17/m17_frame.c b/core/m17/m17_frame.c
+index 7354aec8..2295834b 100644
+--- a/core/m17/m17_frame.c
++++ b/core/m17/m17_frame.c
+@@ -171,10 +171,14 @@ bool m17_link_make(const m17_config_t *cfg, bool data, uint8_t link[30])
+ 
+ static bool gateway_destination(const uint8_t addr[M17_ADDR_BYTES])
+ {
++	// Some gateways send the Base40 spelling "ALL" on RF. Only accept it as an
++	// RX alias. Our own broadcast TX still uses the spec's all-ones address.
++	static const uint8_t all[M17_ADDR_BYTES] = { 0, 0, 0, 0, 0x4c, 0xe1 };
+ 	// The repeater/gateway addresses for echo replies and link announcements.
+ 	static const uint8_t echo[M17_ADDR_BYTES] = { 0, 0, 0, 0x0e, 0xd8, 0x7d };
+ 	static const uint8_t info[M17_ADDR_BYTES] = { 0, 0, 0, 0x0e, 0xcd, 0xb9 };
+-	if (memcmp(addr, echo, M17_ADDR_BYTES) == 0 || memcmp(addr, info, M17_ADDR_BYTES) == 0)
++	if (memcmp(addr, all, M17_ADDR_BYTES) == 0 || memcmp(addr, echo, M17_ADDR_BYTES) == 0 ||
++	    memcmp(addr, info, M17_ADDR_BYTES) == 0)
+ 		return true;
+ 	// Legacy reflector downlinks can keep their shared destination: "M17-XXX M".
+ 	char dest[M17_CALL_MAX + 1];
+diff --git a/docs/spec/settings-store.md b/docs/spec/settings-store.md
+index bf779575..20e11bab 100644
+--- a/docs/spec/settings-store.md
++++ b/docs/spec/settings-store.md
+@@ -160,7 +160,7 @@ callsign. The own DMR ID is always the codeplug's.
+ | SNMP agent | `snmp_read_hash snmp_write_hash` (FNV-1a hashes of the communities, 0 = "public" / none; appended for snmp after `net_link_ip`), `snmp_rf_manager[3]` (the RF manager's DMR ID, little endian, 0 = none; in the old `reserved2[3]`), `snmp_flags` (in the old `reserved4`), `snmp_rf_gap_s` (0 = 60; in the APRS block's old `reserved7`); all zero = the defaults (`snmp.md` 6) |
+ | M17 | Page 1, appended after `aes_mi_res`: six-byte Base40 source (zero: no callsign, RX only), six-byte transmit destination (zero: broadcast), four-bit CAN, an RX CAN check flag and an M17-only VOX enable. These setting bytes default to zero. FM VOX cannot enable M17 VOX. Kept independently of the codeplug and DMR ID. VFO mode value 4 is M17; a build without it uses its default VFO mode. |
+ 
+-M17 normal receive accepts broadcasts, calls addressed to the configured local callsign, shared legacy reflector module destinations such as `M17-M17 Z`, and the gateway destinations `ECHO` and `INFO`. The transmit destination does not affect receive. All accepted destinations still respect the optional RX CAN check. Plain Codec2 3200 streams with supported META types can play without displaying or interpreting the metadata.
++M17 normal receive accepts broadcasts, calls addressed to the configured local callsign, shared legacy reflector module destinations such as `M17-M17 Z`, and the gateway destinations `ECHO` and `INFO`. Some gateways send the literal Base40 address `ALL` instead of the all-ones broadcast address. Accept it on receive, but send the standard address for a broadcast. The transmit destination does not affect receive. All accepted destinations still respect the optional RX CAN check. Plain Codec2 3200 streams with supported META types can play without displaying or interpreting the metadata.
+ | dual watch | `ui_flags` bit 7 (0x80) is talk back (Settings > Talk > Dual watch talk back; off = the bit clear, as in a record from before). Page 1: `dual_b`, the last B: 0 none, 1..1024 a codeplug channel number, 1025 the first VFO, 1026 the second. The UI looks the channel number up again at power-on, in A's zone first, then in the first zone that holds it; if it is gone, the picker opens ([dual-watch.md](../ux/dual-watch.md) 5). `dual_state` bit 0 (`SETTINGS_DUAL_ON`) says the watch was on: the UI starts it again at power-on, with `dual_b` as the channel that wasn't selected and bit 1 (`SETTINGS_DUAL_B_SEL`) set when B was the selected one |
+ | second VFO | Page 1: `vfo_index` (the VFO in use at power off, 0 or 1) and `vfo2_rx_hz` (0 = never set), `vfo2_tx_hz`, `vfo2_talk` (the DMR talk target: ID in bits 0-23, bit 31 private call), tone values and types, `vfo2_mode`, `vfo2_bw`, `vfo2_power` (`SETTINGS_UNSET8` = default), `vfo2_cc`, `vfo2_ts`: the first VFO's fields, unpacked. Dual watch gives each channel its own VFO ([radio-features.md](radio-features.md) 2.1). A record without page 1 reads as the first VFO in use and no second VFO frequency |
+ | dual watch wait | Page 1: `rs_dual_delay`, `radio_settings_t.dual_delay_ms` as n - 1 steps of 100 ms (1 = no wait, 11 = 1 s); 0 (never set, or no page 1) = the default, 1 s. Settings > Talk > Dual watch delay |
+diff --git a/tests/host/m17RxTest.c b/tests/host/m17RxTest.c
+index ed9841b2..19d89b03 100644
+--- a/tests/host/m17RxTest.c
++++ b/tests/host/m17RxTest.c
+@@ -105,6 +105,10 @@ static bool voice_addresses(void)
+ 		{ "ECHO",   0x4d, 0, 0, true,  false }, // scrambled voice is still unsupported
+ 		{ "ECHO",   0x65, 0, 0, true,  false }, // reserved META type
+ 		{ NULL,     0x45, 0, 0, false, true },
++		{ "ALL",       5, 0, 0, false, true }, // Base40 literal from the WPSD RF downlink
++		{ "ALL",    0x45, 1, 7, false, true },
++		{ "ALL",       5, 1, 0, false, false },
++		{ "ALL",       5, 1, 0, true,  true },
+ 		{ NULL,        5, 1, 7, false, true },
+ 		{ "AB2CDE",    5, 0, 0, false, true },
+ 		{ "AB3CDE",    5, 0, 0, false, false },
