@@ -1,0 +1,175 @@
+From 9f41cee7d1ba0b1decb87b352dc4fed46999cc4d Mon Sep 17 00:00:00 2001
+From: HT DigiModes Lab <lab@localhost>
+Date: Sun, 29 Nov 2026 19:56:23 -0700
+Subject: [PATCH] Play M17 gateway echo replies without monitor
+
+Accept the defined ECHO and INFO downlink addresses and keep unencrypted voice playable when it includes extended callsigns. Reject other directed calls and keep CAN, CRC and encrypted-stream checks.
+---
+ core/m17/m17_frame.c          |  9 +++++++--
+ core/m17/m17_rx.c             | 15 +++++++++++----
+ docs/spec/settings-store.md   |  2 +-
+ tests/host/m17RxTest.c        | 14 +++++++++++++-
+ tests/host/m17VoiceLoopTest.c | 11 ++++++-----
+ 5 files changed, 38 insertions(+), 13 deletions(-)
+
+diff --git a/core/m17/m17_frame.c b/core/m17/m17_frame.c
+index bd6e70f3..7354aec8 100644
+--- a/core/m17/m17_frame.c
++++ b/core/m17/m17_frame.c
+@@ -169,8 +169,13 @@ bool m17_link_make(const m17_config_t *cfg, bool data, uint8_t link[30])
+ 	return true;
+ }
+ 
+-static bool reflector_destination(const uint8_t addr[M17_ADDR_BYTES])
++static bool gateway_destination(const uint8_t addr[M17_ADDR_BYTES])
+ {
++	// The repeater/gateway addresses for echo replies and link announcements.
++	static const uint8_t echo[M17_ADDR_BYTES] = { 0, 0, 0, 0x0e, 0xd8, 0x7d };
++	static const uint8_t info[M17_ADDR_BYTES] = { 0, 0, 0, 0x0e, 0xcd, 0xb9 };
++	if (memcmp(addr, echo, M17_ADDR_BYTES) == 0 || memcmp(addr, info, M17_ADDR_BYTES) == 0)
++		return true;
+ 	// Legacy reflector downlinks can keep their shared destination: "M17-XXX M".
+ 	char dest[M17_CALL_MAX + 1];
+ 	if (!m17_address_decode(addr, dest) || strlen(dest) != M17_CALL_MAX ||
+@@ -188,6 +193,6 @@ bool m17_link_matches(const m17_config_t *cfg, const uint8_t link[30])
+ 	return (!cfg->rx_check || can == (cfg->can & M17_CAN_MAX)) &&
+ 	       (memcmp(link, broadcast, M17_ADDR_BYTES) == 0 ||
+ 		(memcmp(cfg->source, unset, M17_ADDR_BYTES) != 0 && memcmp(link, cfg->source, M17_ADDR_BYTES) == 0) ||
+-		reflector_destination(link));
++		gateway_destination(link));
+ }
+ #endif
+diff --git a/core/m17/m17_rx.c b/core/m17/m17_rx.c
+index c55a18b6..7aec7523 100644
+--- a/core/m17/m17_rx.c
++++ b/core/m17/m17_rx.c
+@@ -52,6 +52,13 @@ static int viterbi(int8_t *soft, uint16_t *decisions, bool link, uint8_t *bytes)
+ 	return fec_conv_decode(&convolution, soft, n, decisions, bytes);
+ }
+ 
++static bool plain_voice(uint8_t type_low)
++{
++	// Bits 5–6 describe META, not the codec, when bits 3–4 indicate no encryption.
++	// Gateway voice can carry an extended callsign. We still reject the reserved META type.
++	return (type_low & 0x1f) == 5 && (type_low & 0x60) != 0x60;
++}
++
+ static bool read_link(m17_rx_t *rx)
+ {
+ 	int8_t coded[488];
+@@ -64,8 +71,8 @@ static bool read_link(m17_rx_t *rx)
+ 	if (viterbi(coded, decisions, true, bytes) > 45)
+ 		return false;
+ 	crc = (uint16_t)((bytes[28] << 8) | bytes[29]);
+-	uint8_t stream = bytes[13] & 0x7f;
+-	if ((bytes[12] & 0xf8) != 0 || (stream != 3 && !(CONFIG_M17_VOICE && stream == 5)) ||
++	bool voice = CONFIG_M17_VOICE && plain_voice(bytes[13]);
++	if ((bytes[12] & 0xf8) != 0 || ((bytes[13] & 0x7f) != 3 && !voice) ||
+ 	    m17_crc16(bytes, 28) != crc)
+ 		return false;
+ #if CONFIG_M17_VOICE
+@@ -74,7 +81,7 @@ static bool read_link(m17_rx_t *rx)
+ #endif
+ 	memcpy(rx->link, bytes, sizeof(rx->link));
+ 	#if CONFIG_M17_VOICE
+-	if (stream == 5)
++	if (voice)
+ 		m17_voice_link();
+ #endif
+ 	rx->inverted = inverted;
+@@ -113,7 +120,7 @@ static bool read_stream(m17_rx_t *rx)
+ 		return false;
+ 	unsigned num = ((bytes[0] & 0x7f) << 8) | bytes[1];
+ 	#if CONFIG_M17_VOICE
+-	if ((rx->link[13] & 0x7f) == 5)
++	if (plain_voice(rx->link[13]))
+ 		m17_voice_payload(num, bytes + 2, (bytes[0] & 0x80) != 0);
+ #endif
+ 	rx->stats.frames++;
+diff --git a/docs/spec/settings-store.md b/docs/spec/settings-store.md
+index 6a3603d1..bf779575 100644
+--- a/docs/spec/settings-store.md
++++ b/docs/spec/settings-store.md
+@@ -160,7 +160,7 @@ callsign. The own DMR ID is always the codeplug's.
+ | SNMP agent | `snmp_read_hash snmp_write_hash` (FNV-1a hashes of the communities, 0 = "public" / none; appended for snmp after `net_link_ip`), `snmp_rf_manager[3]` (the RF manager's DMR ID, little endian, 0 = none; in the old `reserved2[3]`), `snmp_flags` (in the old `reserved4`), `snmp_rf_gap_s` (0 = 60; in the APRS block's old `reserved7`); all zero = the defaults (`snmp.md` 6) |
+ | M17 | Page 1, appended after `aes_mi_res`: six-byte Base40 source (zero: no callsign, RX only), six-byte transmit destination (zero: broadcast), four-bit CAN, an RX CAN check flag and an M17-only VOX enable. These setting bytes default to zero. FM VOX cannot enable M17 VOX. Kept independently of the codeplug and DMR ID. VFO mode value 4 is M17; a build without it uses its default VFO mode. |
+ 
+-M17 normal receive accepts broadcasts, calls addressed to the configured local callsign, and shared legacy reflector module destinations such as `M17-M17 Z`. The transmit destination does not affect receive. All three still respect the optional RX CAN check.
++M17 normal receive accepts broadcasts, calls addressed to the configured local callsign, shared legacy reflector module destinations such as `M17-M17 Z`, and the gateway destinations `ECHO` and `INFO`. The transmit destination does not affect receive. All accepted destinations still respect the optional RX CAN check. Plain Codec2 3200 streams with supported META types can play without displaying or interpreting the metadata.
+ | dual watch | `ui_flags` bit 7 (0x80) is talk back (Settings > Talk > Dual watch talk back; off = the bit clear, as in a record from before). Page 1: `dual_b`, the last B: 0 none, 1..1024 a codeplug channel number, 1025 the first VFO, 1026 the second. The UI looks the channel number up again at power-on, in A's zone first, then in the first zone that holds it; if it is gone, the picker opens ([dual-watch.md](../ux/dual-watch.md) 5). `dual_state` bit 0 (`SETTINGS_DUAL_ON`) says the watch was on: the UI starts it again at power-on, with `dual_b` as the channel that wasn't selected and bit 1 (`SETTINGS_DUAL_B_SEL`) set when B was the selected one |
+ | second VFO | Page 1: `vfo_index` (the VFO in use at power off, 0 or 1) and `vfo2_rx_hz` (0 = never set), `vfo2_tx_hz`, `vfo2_talk` (the DMR talk target: ID in bits 0-23, bit 31 private call), tone values and types, `vfo2_mode`, `vfo2_bw`, `vfo2_power` (`SETTINGS_UNSET8` = default), `vfo2_cc`, `vfo2_ts`: the first VFO's fields, unpacked. Dual watch gives each channel its own VFO ([radio-features.md](radio-features.md) 2.1). A record without page 1 reads as the first VFO in use and no second VFO frequency |
+ | dual watch wait | Page 1: `rs_dual_delay`, `radio_settings_t.dual_delay_ms` as n - 1 steps of 100 ms (1 = no wait, 11 = 1 s); 0 (never set, or no page 1) = the default, 1 s. Settings > Talk > Dual watch delay |
+diff --git a/tests/host/m17RxTest.c b/tests/host/m17RxTest.c
+index 46c12a18..ed9841b2 100644
+--- a/tests/host/m17RxTest.c
++++ b/tests/host/m17RxTest.c
+@@ -96,9 +96,19 @@ static bool voice_addresses(void)
+ 		{ "M17-A12 B", 5, 1, 7, false, true },
+ 		{ "M17-M17 Z", 5, 1, 0, false, false },
+ 		{ "M17-M17 Z", 5, 1, 0, true,  true },
++		{ "ECHO",      5, 0, 0, false, true },
++		{ "ECHO",   0x45, 1, 7, false, true }, // plaintext, extended callsign META
++		{ "ECHO",      5, 1, 0, false, false },
++		{ "ECHO",   0x45, 1, 0, true,  true },
++		{ "INFO",   0x05, 0, 0, false, true },
++		{ "UNLINK",    5, 0, 0, false, false },
++		{ "ECHO",   0x4d, 0, 0, true,  false }, // scrambled voice is still unsupported
++		{ "ECHO",   0x65, 0, 0, true,  false }, // reserved META type
++		{ NULL,     0x45, 0, 0, false, true },
+ 		{ NULL,        5, 1, 7, false, true },
+ 		{ "AB2CDE",    5, 0, 0, false, true },
+ 		{ "AB3CDE",    5, 0, 0, false, false },
++		{ "AB3CDE", 0x45, 0, 0, false, false },
+ 		{ "AB3CDE",    5, 0, 0, true,  true },
+ 		{ "M17-M17",   5, 0, 0, false, false },
+ 		{ "M17-M17 1", 5, 0, 0, false, false },
+@@ -114,10 +124,12 @@ static bool voice_addresses(void)
+ 		    (cases[i].dest && !m17_address_encode(cases[i].dest, tx.dest)) || !m17_link_make(&tx, false, link))
+ 			return false;
+ 		link[13] = (link[13] & 0x80) | cases[i].type;
++		if ((cases[i].type & 0x60) == 0x40)
++			memcpy(link + 14, rx.config.source, M17_ADDR_BYTES);
+ 		voice_links = voice_payloads = 0;
+ 		m17_link_frame(link, frame);
+ 		chunks(&rx, frame, false, false);
+-		m17_stream_frame(link, 0, 0x8000, payload, frame);
++		m17_stream_frame(link + 10, 2, 0x8000, payload, frame); // LICH includes TYPE and the start of META
+ 		chunks(&rx, frame, false, false);
+ 		if (rx.stats.links != cases[i].accept || voice_links != cases[i].accept ||
+ 		    rx.stats.frames != cases[i].accept || voice_payloads != cases[i].accept) {
+diff --git a/tests/host/m17VoiceLoopTest.c b/tests/host/m17VoiceLoopTest.c
+index 2a1b6d55..b3997464 100644
+--- a/tests/host/m17VoiceLoopTest.c
++++ b/tests/host/m17VoiceLoopTest.c
+@@ -41,7 +41,8 @@ const board_t board = {.audio = &sound, .baseband = &base};
+ 
+ int main(int argc, char **argv)
+ {
+-	assert(argc == 3);
++	assert(argc == 3 || argc == 4);
++	const char *dest = argc == 4 ? argv[3] : "M17-M17 Z";
+ 	m17_config_t cfg = { .can = 13 };
+ 	char call[M17_CALL_MAX + 1];
+ 	uint8_t link[30];
+@@ -66,8 +67,8 @@ int main(int argc, char **argv)
+ 	assert(m17_link_matches(&rx_cfg, link));
+ 	memset(cfg.dest, 0, sizeof cfg.dest);
+ 	assert(m17_link_make(&cfg, false, link) && memcmp(link, "\xff\xff\xff\xff\xff\xff", 6) == 0);
+-	// A reflector-addressed stream must reach the speaker with monitor off and the RX radio set to #ALL.
+-	assert(m17_address_encode("M17-M17 Z", cfg.dest));
++	// Gateway voice must reach the speaker with monitor off and the RX radio set to #ALL.
++	assert(m17_address_encode(dest, cfg.dest));
+ 	FILE *speech = fopen(argv[1], "rb"), *decoded = fopen(argv[2], "wb");
+ 	assert(speech && decoded && m17_voice_tx_start(false, &cfg) && m17_voice_tx_fill(&air, false));
+ 	int16_t mic[AUDIO_BLOCK_SAMPLES], pcm[AUDIO_BLOCK_SAMPLES];
+@@ -113,8 +114,8 @@ int main(int argc, char **argv)
+ 	m17_voice_stats(&st);
+ 	assert(!audio && !speaker && st.drops == 0 && st.encoded == blocks);
+ 	assert(st.rx_packets * 2 == st.played && st.tx_frames == st.rx_packets && st.pcm_peak > 0);
+-	printf("%u mic blocks, %u M17 frames, %u speaker blocks, peak %u, zero drops\n", blocks, st.rx_packets,
+-	       st.played, st.pcm_peak);
++	printf("%s: %u mic blocks, %u M17 frames, %u speaker blocks, peak %u, zero drops\n", dest, blocks,
++	       st.rx_packets, st.played, st.pcm_peak);
+ 	// The original six-frame data test uses the same station ID and modem on the voice image.
+ 	used = 0;
+ 	last = false;
