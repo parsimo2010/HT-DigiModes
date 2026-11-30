@@ -1,5 +1,7 @@
 # DM-1701 M17 v0.1.1 reflector receive bugfix
 
+**Superseded by [v0.1.2](dm1701-m17-gateway-rx.md)**, which also fixes ECHO replies.
+
 **Firmware `d74204fd` fixes a receive filter that rejected reflector-addressed M17 voice.** The operator reported that v0.1 transmitted through an MMDVM hotspot on M17-M17 module Z, but incoming DroidStar audio played only while SK1 was held. The reflector dashboard showed the DroidStar destination as `M17-M17 Z` and the handheld's outgoing destination as broadcast. That is network evidence, not a capture of the hotspot's RF header. [v0.1.1 prerelease](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.1)
 
 ## Why SK1 made a difference

@@ -1,6 +1,6 @@
 # Native Linux bench handoff
 
-**DM-1701 M17 v0.1.1 (`d74204fd`) fixes normal receive for legacy reflector module destinations.** The operator's installed v0.1 (`d34a98ab`) transmitted through the MMDVM hotspot, but DroidStar receive through M17-M17 Z needed SK1. Host tests reproduced the rejection of the module address and verified the fix. v0.1.1 has not been installed or tested over RF in this session. [Bugfix build and retest](dm1701-m17-reflector-rx.md) · [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
+**DM-1701 M17 v0.1.2 (`9f41cee7`) fixes normal receive for reflector module calls and hotspot ECHO replies.** The operator's installed v0.1 (`d34a98ab`) transmitted through the MMDVM hotspot, but DroidStar receive through M17-M17 Z and ECHO replies needed SK1. Host tests reproduced the rejection of both addresses and verified the fix. v0.1.2 has not been installed or tested over RF in this session. [Bugfix build and retest](dm1701-m17-gateway-rx.md) · [GitHub Wiki operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki).
 
 ## Last RF-verified fallback — 1d27b1a3
 
@@ -10,7 +10,7 @@ The matching private image is `rfoundry_dm1701_m17_voice_codec.bin` in the direc
 
 ## Next session — confirm normal receive through the hotspot
 
-After installing [v0.1.1](dm1701-m17-reflector-rx.md), confirm Quick 4, power-cycle persistence and the expected hotspot frequency. Leave the transmit destination at `#ALL` and turn **CAN RX check Off**. With SK1 released before the start of the over, send plain Codec2 3200 voice from DroidStar through M17-M17 Z and the MMDVM hotspot. Record whether the handheld plays it. Then use [the README TODO list](../README.md#todo--m17-firmware-and-bench-verification) for the remaining checks, including matching and mismatched CAN, directed calls, power, timeout and VOX. M17 scan and dual watch still need implementation.
+After installing [v0.1.2](dm1701-m17-gateway-rx.md), confirm Quick 4, power-cycle persistence and the expected hotspot frequency. Turn **CAN RX check Off**. Try the hotspot's **ECHO** service, then return transmit destination to `#ALL` and try a new Codec2 3200 voice over from DroidStar through M17-M17 Z. Leave SK1 released before each downlink begins. Then use [the README TODO list](../README.md#todo--m17-firmware-and-bench-verification) for the remaining checks, including matching and mismatched CAN, directed calls, power, timeout and VOX. M17 scan and dual watch still need implementation.
 
 Revision 67eb376f is a first-menu fallback with a fixed M17 power and the legacy voice-duration cap. The earlier 1d27b1a3 image remains the fallback with independently recorded two-way voice and data. The v0.1 modem/reflector smoke test is operator-reported and not an equivalent measurement.
 
