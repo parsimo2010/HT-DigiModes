@@ -19,7 +19,12 @@ def render_view(image, elf):
     symbols = subprocess.check_output(["arm-none-eabi-nm", "--defined-only", elf], text=True)
     # GCC can split the range check from the switch when link-time optimization is on.
     entries = {s[2]: int(s[0], 16) for line in symbols.splitlines() if len(s := line.split()) == 3}
-    entry = entries.get("debuglink_view_section") or entries["debuglink_view_section.part.0"]
+    entry = entries.get("debuglink_view_section") or entries.get("debuglink_view_section.part.0")
+    bound_view = entry is None
+    if bound_view:
+        # This compiler's proven LTO clone binds the radio view to hostlink_view. Only the
+        # section number and text destination remain arguments. The M17 view does not read it.
+        entry = entries["debuglink_view_section.part.0.constprop.0"]
     cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     flash, ram = 0x0800c000, 0x20000000
     cpu.mem_map(flash, 0xf4000)
@@ -30,7 +35,7 @@ def render_view(image, elf):
     cpu.mem_write(ram, struct.pack("<IIIBxxx", buffer, 512, 0, 0))
     stop = ram + 0x1000
     cpu.reg_write(UC_ARM_REG_R0, 39)  # appended M17 section at this revision
-    cpu.reg_write(UC_ARM_REG_R1, 0)   # the M17 renderer needs no radio state
+    cpu.reg_write(UC_ARM_REG_R1, ram if bound_view else 0)
     cpu.reg_write(UC_ARM_REG_R2, ram)
     cpu.reg_write(UC_ARM_REG_SP, ram + 0x20000)
     cpu.reg_write(UC_ARM_REG_LR, stop | 1)

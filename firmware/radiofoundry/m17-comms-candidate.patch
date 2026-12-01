@@ -1,0 +1,2558 @@
+diff --git a/boards/uv380_family/input_uvf.c b/boards/uv380_family/input_uvf.c
+index 645c52c7..56233f9c 100644
+--- a/boards/uv380_family/input_uvf.c
++++ b/boards/uv380_family/input_uvf.c
+@@ -9,6 +9,10 @@
+ #include "fsmc_keypad/fsmc_keypad.h"
+ #include "input/quadrature/quadrature.h"
+ 
++#if CONFIG_M17_VOICE && CONFIG_USB
++#include "usb/usb_device.h"
++#endif
++
+ #define ROW_COUNT	3
+ #define NO_KEY		STM32_KEYPAD_NO_KEY
+ 
+@@ -100,4 +104,20 @@ void EXTI15_10_IRQHandler(void)
+ 	}
+ }
+ 
+-const hal_input_t uvf_input = { .init = init, .scan = scan, .encoder = encoder, .encoder_stats = encoder_stats };
++#if CONFIG_M17_VOICE
++static hal_accessory_ptt_t accessory_ptt(void)
++{
++#if CONFIG_USB
++	if (usb_device_configured())
++		return ACCESSORY_PTT_BLOCKED;
++#endif
++	return PIN_READ(PIN_PTT_EXT) ? ACCESSORY_PTT_UP : ACCESSORY_PTT_DOWN;
++}
++#endif
++
++const hal_input_t uvf_input = {
++	.init = init, .scan = scan, .encoder = encoder, .encoder_stats = encoder_stats,
++#if CONFIG_M17_VOICE
++	.accessory_ptt = accessory_ptt,
++#endif
++};
+diff --git a/core/m17/m17_config.h b/core/m17/m17_config.h
+index 85977536..e5dfe7f0 100644
+--- a/core/m17/m17_config.h
++++ b/core/m17/m17_config.h
+@@ -16,7 +16,8 @@ typedef struct {
+ 	uint8_t vox;			// opt-in for M17, separate from FM VOX
+ 	uint8_t reserved0;		// occupied by settings_t tail padding before hear_all
+ 	uint8_t hear_all;		// 1 bypasses destination filtering only
+-	uint8_t reserved1[3];		// keep the next settings field aligned without implicit padding
++	uint8_t tx_1600;		// 1: Codec2 1600 voice + eight stream data bytes per frame
++	uint8_t reserved1[2];		// keep the next settings field aligned without implicit padding
+ } m17_config_t;
+ 
+ static inline bool m17_hear_all(const m17_config_t *cfg) { return cfg->hear_all == 1u; }
+diff --git a/core/m17/m17_frame.c b/core/m17/m17_frame.c
+index c462c541..3eefe1cc 100644
+--- a/core/m17/m17_frame.c
++++ b/core/m17/m17_frame.c
+@@ -177,7 +177,7 @@ bool m17_link_make(const m17_config_t *cfg, bool data, uint8_t link[30])
+ 		memcpy(link, broadcast, M17_ADDR_BYTES);
+ 	memcpy(link + 6, cfg->source, M17_ADDR_BYTES);
+ 	link[12] = (cfg->can & M17_CAN_MAX) >> 1;
+-	link[13] = (uint8_t)((cfg->can << 7) | (data ? 3 : 5));
++	link[13] = (uint8_t)((cfg->can << 7) | (data ? 3 : cfg->tx_1600 == 1 ? 7 : 5));
+ 	uint16_t crc = m17_crc16(link, 28);
+ 	link[28] = crc >> 8;
+ 	link[29] = (uint8_t)crc;
+diff --git a/core/m17/m17_rx.c b/core/m17/m17_rx.c
+index 9931e56f..35bd038a 100644
+--- a/core/m17/m17_rx.c
++++ b/core/m17/m17_rx.c
+@@ -55,7 +55,8 @@ static bool plain_voice(uint8_t type_low)
+ {
+ 	// Bits 5–6 describe META, not the codec, when bits 3–4 indicate no encryption.
+ 	// Gateway voice can carry an extended callsign. We still reject the reserved META type.
+-	return (type_low & 0x1f) == 5 && (type_low & 0x60) != 0x60;
++	uint8_t type = type_low & 0x1f;
++	return (type == 5 || type == 7) && (type_low & 0x60) != 0x60;
+ }
+ 
+ #if CONFIG_M17_VOICE
+@@ -64,9 +65,13 @@ static bool plain_packet(uint8_t type_low)
+ 	return (type_low & 0x1f) == 0 && (type_low & 0x60) != 0x60;
+ }
+ 
+-// One bounded, in-RAM message for the operator. The UI sees only CRC-checked, printable text.
+-static uint8_t sms_bytes[sizeof(m17_sms_t)];
+-static uint32_t sms_generation;
++// One writer (radio task) and concurrent UI reads. Publish a slot only after
++// all bytes are complete. A read marker is tied to the packet ID, not the slot.
++static struct {
++	uint32_t stamp, read;
++	uint8_t bytes[sizeof(m17_sms_t)];
++} sms_slots[M17_SMS_INBOX_SIZE];
++static uint32_t sms_latest;
+ 
+ static void publish_sms(const m17_rx_t *rx)
+ {
+@@ -96,24 +101,64 @@ static void publish_sms(const m17_rx_t *rx)
+ 	if (!out)
+ 		return;
+ 	const uint8_t *b = (const uint8_t *)&sms;
+-	__atomic_add_fetch(&sms_generation, 1, __ATOMIC_SEQ_CST);
++	uint32_t id = m17_sms_latest() + 1;
++	// 31 bits keep the low stamp bit for a writer in progress.
++	if (id >= (UINT32_C(1) << 31))
++		id = 1;
++	unsigned slot = (id - 1) % M17_SMS_INBOX_SIZE;
++	__atomic_store_n(&sms_slots[slot].stamp, id << 1 | 1, __ATOMIC_SEQ_CST);
++	__atomic_store_n(&sms_slots[slot].read, 0, __ATOMIC_RELAXED);
+ 	for (unsigned i = 0; i < sizeof sms; i++)
+-		__atomic_store_n(&sms_bytes[i], b[i], __ATOMIC_RELAXED);
+-	__atomic_add_fetch(&sms_generation, 1, __ATOMIC_SEQ_CST);
++		__atomic_store_n(&sms_slots[slot].bytes[i], b[i], __ATOMIC_RELAXED);
++	__atomic_store_n(&sms_slots[slot].stamp, id << 1, __ATOMIC_RELEASE);
++	__atomic_store_n(&sms_latest, id, __ATOMIC_RELEASE);
+ }
+ 
+-bool m17_sms_snapshot(m17_sms_t *sms)
++uint32_t m17_sms_latest(void) { return __atomic_load_n(&sms_latest, __ATOMIC_ACQUIRE); }
++
++uint16_t m17_sms_count(void)
++{
++	uint32_t id = m17_sms_latest();
++	return id < M17_SMS_INBOX_SIZE ? (uint16_t)id : M17_SMS_INBOX_SIZE;
++}
++
++uint16_t m17_sms_unread(void)
++{
++	uint16_t n = 0;
++	uint32_t latest = m17_sms_latest();
++	for (unsigned i = 0; i < M17_SMS_INBOX_SIZE; i++) {
++		uint32_t stamp = __atomic_load_n(&sms_slots[i].stamp, __ATOMIC_ACQUIRE);
++		uint32_t id = stamp >> 1;
++		if (id && latest - id < M17_SMS_INBOX_SIZE && !(stamp & 1u) &&
++		    __atomic_load_n(&sms_slots[i].read, __ATOMIC_RELAXED) != id)
++			n++;
++	}
++	return n;
++}
++
++bool m17_sms_get(uint32_t id, m17_sms_t *sms, bool mark_read)
+ {
+-	uint32_t before = __atomic_load_n(&sms_generation, __ATOMIC_ACQUIRE);
+-	if (!before || (before & 1))
++	if (!id || m17_sms_latest() - id >= M17_SMS_INBOX_SIZE)
++		return false;
++	unsigned slot = (id - 1) % M17_SMS_INBOX_SIZE;
++	if (__atomic_load_n(&sms_slots[slot].stamp, __ATOMIC_ACQUIRE) != (id << 1))
+ 		return false;
+ 	uint8_t *b = (uint8_t *)sms;
+ 	for (unsigned i = 0; i < sizeof *sms; i++)
+-		b[i] = __atomic_load_n(&sms_bytes[i], __ATOMIC_RELAXED);
++		b[i] = __atomic_load_n(&sms_slots[slot].bytes[i], __ATOMIC_RELAXED);
++	sms->unread = __atomic_load_n(&sms_slots[slot].read, __ATOMIC_RELAXED) != id;
+ 	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+-	return before == __atomic_load_n(&sms_generation, __ATOMIC_RELAXED);
++	if (__atomic_load_n(&sms_slots[slot].stamp, __ATOMIC_RELAXED) != (id << 1))
++		return false;
++	// Only the UI marks a slot. A racing writer assigns a different ID, so
++	// a delayed mark for the previous packet cannot mark the new one.
++	if (mark_read)
++		__atomic_store_n(&sms_slots[slot].read, id, __ATOMIC_RELAXED);
++	return true;
+ }
+ 
++bool m17_sms_snapshot(m17_sms_t *sms) { return m17_sms_get(m17_sms_latest(), sms, false); }
++
+ static bool read_packet(m17_rx_t *rx)
+ {
+ 	int8_t coded[420];
+@@ -165,7 +210,7 @@ static bool start_link(m17_rx_t *rx, const uint8_t *bytes, bool inverted)
+ #if CONFIG_M17_VOICE
+ 	rx->packet_used = 0;
+ 	if (plain_voice(bytes[13]))
+-		m17_voice_link();
++		m17_voice_link((bytes[13] & 0x1f) == 7);
+ #endif
+ 	rx->inverted = inverted;
+ 	rx->linked = true;
+diff --git a/core/m17/m17_rx.h b/core/m17/m17_rx.h
+index af00ae92..a4a6ea1e 100644
+--- a/core/m17/m17_rx.h
++++ b/core/m17/m17_rx.h
+@@ -34,13 +34,18 @@ typedef struct {
+ } m17_rx_t;
+ 
+ #if CONFIG_M17_VOICE
+-enum { M17_SMS_PREVIEW = 120 };
++enum { M17_SMS_PREVIEW = 120, M17_SMS_INBOX_SIZE = 8 };
+ typedef struct {
+ 	char text[M17_SMS_PREVIEW + 1];
+ 	uint8_t source[M17_ADDR_BYTES];
+-	bool truncated;
++	bool truncated, unread;
+ } m17_sms_t;
+ 
++// IDs are nonzero and remain valid until their RAM inbox slot is reused.
++uint32_t m17_sms_latest(void);
++uint16_t m17_sms_count(void);
++uint16_t m17_sms_unread(void);
++bool m17_sms_get(uint32_t id, m17_sms_t *sms, bool mark_read);
+ bool m17_sms_snapshot(m17_sms_t *sms);
+ #endif
+ 
+diff --git a/core/m17/m17_voice.c b/core/m17/m17_voice.c
+index 15515668..32a371a8 100644
+--- a/core/m17/m17_voice.c
++++ b/core/m17/m17_voice.c
+@@ -3,7 +3,7 @@
+ // Codec2 is supplied as a separate LGPL library. Each direction owns the queue's head or tail.
+ #include <string.h>
+ #include "board.h"
+-#include "codec2_mod.h"
++#include "codec2_1600.h"
+ #include "m17_voice.h"
+ #include "m17_frame.h"
+ 
+@@ -15,6 +15,11 @@ static union {
+ } codec;
+ static volatile unsigned mode;
+ static bool audio_on, primed, routed, tx_final, pending_rx, data_test;
++static bool active_1600, pending_1600;
++static int16_t half_pcm[CODEC2_1600_SAMPLES];
++static unsigned pcm_pos;
++static uint8_t text_packet[1 + M17_TX_TEXT_MAX + 1 + 2];
++static unsigned text_len, text_at;
+ static volatile bool last_queued;
+ static volatile uint32_t head, tail;
+ static uint8_t queue[QUEUE][8];
+@@ -23,7 +28,7 @@ static uint32_t last_play_us, prev_play;
+ static uint16_t last_rx_number;
+ static bool have_number;
+ static uint8_t link[30], packed[320], last_half[8];
+-static unsigned pending;
++static unsigned pending, part;
+ static uint16_t number;
+ 
+ #define LOAD(p) __atomic_load_n(&(p), __ATOMIC_ACQUIRE)
+@@ -54,28 +59,47 @@ static void audio_block(const int16_t *mic, int16_t *speaker, void *ctx)
+ 	unsigned h = LOAD(head), t = LOAD(tail);
+ 	memset(speaker, 0, AUDIO_BLOCK_SAMPLES * sizeof(*speaker));
+ 	if (LOAD(mode) == TRANSMIT) {
++		unsigned level = peak(mic);
++		if (level > stats.mic_peak)
++			stats.mic_peak = level;
++		if (active_1600) {
++			memcpy(half_pcm + pcm_pos, mic, AUDIO_BLOCK_SAMPLES * sizeof(*mic));
++			pcm_pos ^= AUDIO_BLOCK_SAMPLES;
++			if (pcm_pos)
++				return; // 1600 encodes two 20 ms blocks at once
++		}
+ 		if (h - t == QUEUE) {
+ 			stats.drops++;
+ 			return;
+ 		}
+-		unsigned level = peak(mic);
+-		if (level > stats.mic_peak)
+-			stats.mic_peak = level;
+-		codec2_encode(&codec.enc, queue[h % QUEUE], mic);
++		if (active_1600)
++			codec2_mod_encode_1600(&codec.enc, queue[h % QUEUE], half_pcm);
++		else
++			codec2_encode(&codec.enc, queue[h % QUEUE], mic);
+ 		STORE(head, h + 1);
+ 		stats.encoded++;
+ 	} else if (LOAD(mode) == RECEIVE) {
+-		if (!primed && (h - t >= 4 || (last_queued && h != t)))
++		if (!primed && (h - t >= (active_1600 ? 2u : 4u) || (last_queued && h != t)))
+ 			primed = true;
+-		if (!primed || h == t)
++		if (!primed || (!pcm_pos && h == t))
+ 			return;
+-		codec2_decode(&codec.dec, speaker, queue[t % QUEUE]);
+-		STORE(tail, t + 1);
++		if (active_1600) {
++			if (!pcm_pos) {
++				codec2_mod_decode_1600(&codec.dec, half_pcm, queue[t % QUEUE]);
++				STORE(tail, t + 1);
++			}
++			memcpy(speaker, half_pcm + pcm_pos, AUDIO_BLOCK_SAMPLES * sizeof(*speaker));
++			pcm_pos ^= AUDIO_BLOCK_SAMPLES;
++		} else {
++			codec2_decode(&codec.dec, speaker, queue[t % QUEUE]);
++			STORE(tail, t + 1);
++		}
+ 		stats.played++;
+ 		unsigned level = peak(speaker);
+ 		if (level > stats.pcm_peak)
+ 			stats.pcm_peak = level;
+ 	}
++
+ }
+ 
+ void m17_voice_audio_stop(void)
+@@ -91,11 +115,14 @@ void m17_voice_audio_stop(void)
+ 	STORE(tail, 0);
+ }
+ 
+-static bool audio_start(unsigned next)
++static bool audio_start(unsigned next, bool voice_data)
+ {
+ 	if (!board.audio || !board.audio->start || !board.audio->stop || !board.audio->speaker_pcm)
+ 		return false;
+ 	m17_voice_audio_stop();
++	_Static_assert(CODEC2_1600_SAMPLES == 2 * AUDIO_BLOCK_SAMPLES, "two audio blocks");
++	active_1600 = voice_data;
++	pcm_pos = 0;
+ 	memset(&codec, 0, sizeof(codec));
+ 	if (next == RECEIVE)
+ 		codec2_decoder_init(&codec.dec);
+@@ -108,13 +135,14 @@ static bool audio_start(unsigned next)
+ 	return audio_on;
+ }
+ 
+-void m17_voice_link(void)
++void m17_voice_link(bool voice_data)
+ {
+ 	stats.rx_packets = stats.played = stats.pcm_peak = stats.drops = 0;
+ 	stats.rx_hash = 2166136261u;
+ 	have_number = false;
+ 	prev_play = 0;
+ 	last_play_us = board.baseband->now_us();
++	pending_1600 = voice_data;
+ 	pending_rx = true;
+ }
+ 
+@@ -125,13 +153,15 @@ void m17_voice_payload(uint16_t num, const uint8_t data[16], bool last)
+ 	have_number = true;
+ 	last_rx_number = num;
+ 	unsigned h = LOAD(head), t = LOAD(tail);
+-	if (h - t > QUEUE - 2) {
++	unsigned blocks = active_1600 ? 1u : 2u;
++	if (h - t > QUEUE - blocks) {
+ 		stats.drops++;
+ 		return;
+ 	}
+ 	memcpy(queue[h % QUEUE], data, 8);
+-	memcpy(queue[(h + 1) % QUEUE], data + 8, 8);
+-	STORE(head, h + 2);
++	if (!active_1600)
++		memcpy(queue[(h + 1) % QUEUE], data + 8, 8);
++	STORE(head, h + blocks);
+ 	stats.rx_packets++;
+ 	stats.rx_hash = hash_block(stats.rx_hash, data, 16);
+ 
+@@ -142,7 +172,7 @@ void m17_voice_payload(uint16_t num, const uint8_t data[16], bool last)
+ void m17_voice_rx_service(uint32_t now_ms)
+ {
+ 	if (pending_rx)
+-		audio_start(RECEIVE);
++		audio_start(RECEIVE, pending_1600);
+ 	if (LOAD(mode) != RECEIVE)
+ 		return;
+ 	if (!routed && stats.rx_packets) {
+@@ -162,27 +192,86 @@ void m17_voice_rx_service(uint32_t now_ms)
+ 
+ bool m17_voice_rx_active(void) { return LOAD(mode) == RECEIVE && routed; }
+ 
+-bool m17_voice_tx_start(bool send_test_data, const m17_config_t *cfg)
++static void begin_tx(void)
+ {
+-	data_test = send_test_data;
+-	if (!m17_link_make(cfg, data_test, link) || (!data_test && !audio_start(TRANSMIT)))
+-		return false;
+ 	// Three 40 ms preambles allow the mic and transmitter to start before live speech.
+ 	memset(packed, 0x77, 144);
+ 	m17_link_frame(link, packed + 144);
+ 	pending = 192;
+-	number = 0;
++	number = part = 0;
+ 	tx_final = false;
+ 	stats.encoded = stats.tx_frames = stats.mic_peak = stats.drops = 0;
+ 	memset(last_half, 0, sizeof(last_half));
++}
++
++bool m17_voice_tx_start(bool send_test_data, const m17_config_t *cfg)
++{
++	text_len = 0;
++	data_test = send_test_data;
++	if (!m17_link_make(cfg, data_test, link) || (!data_test && !audio_start(TRANSMIT, cfg->tx_1600 == 1)))
++		return false;
++	if (data_test)
++		active_1600 = false;
++	begin_tx();
+ 	return true;
+ }
+ 
++bool m17_sms_tx_start(const char *text, const m17_config_t *cfg)
++{
++	unsigned n = 0;
++	while (n <= M17_TX_TEXT_MAX && text[n]) {
++		unsigned c = (uint8_t)text[n++];
++		if (c < 32 || c > 126)
++			return false;
++	}
++	if (!n || n > M17_TX_TEXT_MAX || !m17_link_make(cfg, false, link))
++		return false;
++	m17_voice_audio_stop();
++	data_test = active_1600 = false;
++	link[13] &= 0x80; // packet TYPE, preserving the low CAN bit
++	text_packet[0] = M17_PACKET_SMS;
++	memcpy(text_packet + 1, text, n + 1); // UTF-8 terminator (keypad ASCII subset)
++	uint16_t crc = m17_crc16(text_packet, n + 2);
++	text_packet[n + 2] = crc >> 8;
++	text_packet[n + 3] = crc;
++	text_at = 0;
++	text_len = n + 4;
++	begin_tx();
++	return true;
++}
++
++static void end_tx(void)
++{
++	for (unsigned i = 0; i < 48; i += 2) {
++		packed[pending++] = 0x55;
++		packed[pending++] = 0x5d;
++	}
++	tx_final = true;
++}
++
++static void append_packet(void)
++{
++	uint8_t chunk[M17_PACKET_CHUNK] = {0};
++	unsigned n = text_len - text_at;
++	bool last = n <= M17_PACKET_CHUNK;
++	if (!last)
++		n = M17_PACKET_CHUNK;
++	memcpy(chunk, text_packet + text_at, n);
++	uint8_t meta = (uint8_t)(last ? 0x80u | (n << 2) : (unsigned)number << 2);
++	m17_packet_frame(chunk, meta, packed + pending);
++	text_at += n;
++	pending += M17_FRAME_BYTES;
++	number++;
++	stats.tx_frames++;
++	if (last)
++		end_tx();
++}
++
+ static void append_frame(bool final)
+ {
+-	uint8_t data[16];
++	uint8_t data[16] = {0}; // 1600 leaves the separate data subchannel idle
+ 	unsigned h = LOAD(head), t = LOAD(tail);
+-	for (unsigned i = 0; i < 2; i++) {
++	for (unsigned i = 0; i < (active_1600 ? 1u : 2u); i++) {
+ 		if (t != h) {
+ 			memcpy(last_half, queue[t % QUEUE], 8);
+ 			t++;
+@@ -194,18 +283,13 @@ static void append_frame(bool final)
+ 		for (unsigned i = 0; i < sizeof(data); ++i)
+ 			data[i] = i;
+ 	}
+-	unsigned part = number % 6;
+ 	m17_stream_frame(link + 5 * part, part, number | (final ? 0x8000u : 0), data, packed + pending);
+ 	pending += 48;
+ 	number = (number + 1) & 0x7fff;
++	part = (part + 1) % 6;
+ 	stats.tx_frames++;
+-	if (final) {
+-		for (unsigned i = 0; i < 48; i += 2) {
+-			packed[pending++] = 0x55;
+-			packed[pending++] = 0x5d;
+-		}
+-		tx_final = true;
+-	}
++	if (final)
++		end_tx();
+ }
+ 
+ bool m17_voice_tx_fill(const hal_air_t *air, bool finish)
+@@ -222,10 +306,15 @@ bool m17_voice_tx_fill(const hal_air_t *air, bool finish)
+ 		return false;
+ 	while (air->tx_space() > 0) {
+ 		if (pending < chunk && !tx_final) {
+-			unsigned n = LOAD(head) - LOAD(tail);
+-			if (!data_test && n < 2 && !finish)
+-				return true;
+-			append_frame(data_test ? number == 5 : finish && n <= 2);
++			if (text_len) {
++				append_packet();
++			} else {
++				unsigned n = LOAD(head) - LOAD(tail);
++				unsigned blocks = active_1600 ? 1u : 2u;
++				if (!data_test && n < blocks && !finish)
++					return true;
++				append_frame(data_test ? number == 5 : finish && n <= blocks);
++			}
+ 		}
+ 		if (!pending || (pending < chunk && !tx_final))
+ 			return true;
+diff --git a/core/m17/m17_voice.h b/core/m17/m17_voice.h
+index f59d14e9..482daa7e 100644
+--- a/core/m17/m17_voice.h
++++ b/core/m17/m17_voice.h
+@@ -11,13 +11,15 @@ typedef struct {
+ } m17_voice_stats_t;
+ 
+ // Radio task owns sessions and the modem. The 20 ms audio callback owns the codec state.
+-void m17_voice_link(void);
++void m17_voice_link(bool voice_data);
+ void m17_voice_payload(uint16_t number, const uint8_t data[16], bool last);
+ void m17_voice_rx_service(uint32_t now_ms);
+ bool m17_voice_rx_active(void);
+ void m17_voice_audio_stop(void);
+ #include "m17_config.h"
++enum { M17_TX_TEXT_MAX = 60 };
+ bool m17_voice_tx_start(bool send_test_data, const m17_config_t *cfg);
++bool m17_sms_tx_start(const char *text, const m17_config_t *cfg);
+ bool m17_voice_tx_fill(const hal_air_t *air, bool finish);
+ void m17_voice_stats(m17_voice_stats_t *out);
+ #endif
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 1c4d8104..37d3d344 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -432,6 +432,12 @@ typedef struct {
+ #define RADIO_LED_GREEN		0x01u	// radio_view_t.leds
+ #define RADIO_LED_RED		0x02u
+ 
++#if CONFIG_M17_VOICE
++enum { M17_SMS_TX_IDLE, M17_SMS_TX_SENT, M17_SMS_TX_REFUSED, M17_SMS_TX_FAILED };
++enum { M17_EXT_NONE, M17_EXT_IDLE, M17_EXT_ARMED, M17_EXT_CONFIRM, M17_EXT_TX, M17_EXT_BLOCKED };
++enum { M17_EXT_DISARM, M17_EXT_ARM, M17_EXT_START };
++#endif
++
+ typedef struct {
+ 	radio_state_t state;
+ 	uint8_t tx_deny;	// tx_deny_t, while RS_TX_DENIED
+@@ -533,6 +539,7 @@ typedef struct {
+ 	struct {
+ 		uint8_t dst[6], src[6], can;
+ 		uint8_t tx_dest[6], tx_can;
++		uint8_t sms_serial, sms_result, accessory;
+ 		bool valid;
+ 	} m17;
+ #endif
+@@ -617,6 +624,10 @@ void radio_req_ptt(bool down);
+ #if CONFIG_M17_PTT_TEST || CONFIG_M17_VOICE
+ // Input engine only. The bench verifies both physical contacts again in the radio task.
+ #define RADIO_PTT_LOCAL_TEST 3
++#if CONFIG_M17_VOICE
++bool radio_req_m17_sms(const char *text, const uint8_t dest[6], const radio_view_t *from);
++bool radio_req_m17_accessory(uint8_t action);
++#endif
+ void radio_req_ptt_local_test(bool down);
+ #endif
+ // PTT for a host audio session (USRP, docs/spec/usb-audio.md): the host's samples go on air instead of the microphone
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 035880e4..ebceb5cb 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -22,6 +22,7 @@
+ #if CONFIG_M17_VOICE
+ #include "m17/m17_voice.h"
+ #include "m17/m17_memory.h"
++#include "storage/storage.h"
+ #endif
+ #endif
+ #include "codeplug/codeplug_modes.h"	// channel kinds (docs/spec/channel-modes.md): parked channels, in every build
+@@ -902,6 +903,7 @@ static void tune(radio_sm_t *sm, uint32_t now_ms)
+ #endif
+ #if CONFIG_M17_VOICE
+ 	sm->view.m17.valid = false;
++	sm->m17_ext_armed = sm->m17_ext_low = false;
+ 	if (sm->view.ch.kind == CODEPLUG_KIND_M17) {
+ 		m17_memory_t mem = {0};
+ 		m17_memory_load(sm->view.channel_number, &sm->view.ch, &mem);
+@@ -7890,7 +7892,7 @@ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ #if CONFIG_M17_VOICE
+ 	m17_voice_rx_service(now_ms);
+ 	const uint8_t *link = m17_receiver.frame.link;
+-	if (m17_receiver.frame.linked && (link[13] & 31) == 5) {
++	if (m17_receiver.frame.linked && ((link[13] & 31) == 5 || (link[13] & 31) == 7)) {
+ 		const uint8_t *src = link + 6;
+ 		char check[M17_CALL_MAX + 1];
+ 		// A gateway can supply the original source in the extended-callsign META.
+@@ -7923,11 +7925,123 @@ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ #endif
+ 
+ #if CONFIG_M17_VOICE
++enum { SMS_QUEUE_MS = 1000, SMS_TX_CAP_MS = 650, EXT_ARM_MS = 15000, EXT_STABLE_MS = 40, EXT_CAP_MS = 60000 };
++enum { VOICE_LOCAL, VOICE_VOX, VOICE_EXTERNAL };
++
++typedef struct {
++	uint32_t id, queued_ms, rx_hz, tx_hz;
++	uint16_t channel;
++	uint8_t vfo_index, dest[M17_ADDR_BYTES];
++	char text[M17_TX_TEXT_MAX + 1];
++} m17_outbox_t;
++
++static m17_outbox_t m17_outbox;
++static uint32_t m17_outbox_serial;
++
++uint32_t radio_sm_m17_sms_stage(const char *text, const uint8_t dest[6], const radio_view_t *from, uint32_t now)
++{
++	if (from->ch.mode != RADIO_MODE_M17 || from->state != RS_IDLE || from->scan || from->hotspot)
++		return 0;
++	size_t n = 0;
++	while (n <= M17_TX_TEXT_MAX && text[n]) {
++		uint8_t c = (uint8_t)text[n++];
++		if (c < 32 || c > 126)
++			return 0;
++	}
++	if (!n || n > M17_TX_TEXT_MAX)
++		return 0;
++	char address[M17_CALL_MAX + 1];
++	static const uint8_t all[M17_ADDR_BYTES];
++	if (memcmp(dest, all, sizeof all) && !m17_address_decode(dest, address))
++		return 0;
++	storage_quick_lock();
++	uint32_t id = 0;
++	if (!m17_outbox.id || now - m17_outbox.queued_ms > SMS_QUEUE_MS) {
++		id = ++m17_outbox_serial;
++		if (!id)
++			id = ++m17_outbox_serial;
++		m17_outbox.id = id;
++		m17_outbox.queued_ms = now;
++		m17_outbox.rx_hz = from->ch.rx_hz;
++		m17_outbox.tx_hz = from->ch.tx_hz;
++		m17_outbox.channel = from->channel_number;
++		m17_outbox.vfo_index = from->vfo ? from->vfo_index : UINT8_MAX;
++		memcpy(m17_outbox.dest, dest, sizeof m17_outbox.dest);
++		memcpy(m17_outbox.text, text, n + 1);
++	}
++	storage_quick_unlock();
++	return id;
++}
++
++void radio_sm_m17_sms_discard(uint32_t ticket)
++{
++	storage_quick_lock();
++	if (m17_outbox.id == ticket)
++		m17_outbox.id = 0;
++	storage_quick_unlock();
++}
++
++static bool take_sms(uint32_t ticket, m17_outbox_t *sms)
++{
++	storage_quick_lock();
++	bool ok = m17_outbox.id && m17_outbox.id == ticket;
++	if (ok) {
++		*sms = m17_outbox;
++		m17_outbox.id = 0;
++	}
++	storage_quick_unlock();
++	return ok;
++}
++
++static void sms_notice(radio_sm_t *sm, uint8_t result)
++{
++	sm->view.m17.sms_result = result;
++	sm->view.m17.sms_serial++;
++	changed(sm);
++}
++
++static hal_accessory_ptt_t accessory_read(void)
++{
++	return board.input && board.input->accessory_ptt ? board.input->accessory_ptt() : ACCESSORY_PTT_UNAVAILABLE;
++}
++
++static void accessory_poll(radio_sm_t *sm, uint32_t now_ms)
++{
++	hal_accessory_ptt_t ptt = accessory_read();
++	bool can_arm = m17_vfo(sm) && !sm->view.scan && !sm->m17_voice_open;
++	if (!can_arm || ptt == ACCESSORY_PTT_BLOCKED || ptt == ACCESSORY_PTT_UNAVAILABLE ||
++	    now_ms - sm->m17_ext_armed_ms >= EXT_ARM_MS)
++		sm->m17_ext_armed = false;
++	if (sm->m17_ext_armed && ptt == ACCESSORY_PTT_DOWN) {
++		if (!sm->m17_ext_low) {
++			sm->m17_ext_low = true;
++			sm->m17_ext_low_ms = now_ms;
++		}
++	} else {
++		sm->m17_ext_low = false;
++	}
++	uint8_t state = ptt == ACCESSORY_PTT_UNAVAILABLE ? M17_EXT_NONE :
++			sm->m17_ext_tx ? M17_EXT_TX :
++			ptt == ACCESSORY_PTT_BLOCKED ? M17_EXT_BLOCKED :
++			!sm->m17_ext_armed ? M17_EXT_IDLE :
++			sm->m17_ext_low && now_ms - sm->m17_ext_low_ms >= EXT_STABLE_MS ?
++			M17_EXT_CONFIRM : M17_EXT_ARMED;
++	if (sm->view.m17.accessory != state) {
++		sm->view.m17.accessory = state;
++		changed(sm);
++	}
++}
++
+ static void voice_tx_event(const air_event_t *event, void *ctx)
+ {
+ 	radio_sm_t *sm = ctx;
+-	if (event->kind == AIR_EV_TX_DONE || event->kind == AIR_EV_TX_UNDERRUN)
+-		__atomic_store_n(&sm->m17_voice_done, true, __ATOMIC_RELEASE);
++	if (event->kind == AIR_EV_TX_UNDERRUN)
++		__atomic_store_n(&sm->m17_voice_event, AIR_EV_TX_UNDERRUN, __ATOMIC_RELEASE);
++	else if (event->kind == AIR_EV_TX_DONE) {
++		uint8_t pending = 0;
++		__atomic_compare_exchange_n(&sm->m17_voice_event, &pending, AIR_EV_TX_DONE, false,
++					    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++	}
+ }
+ 
+ static void voice_tx_close(radio_sm_t *sm, uint32_t now_ms)
+@@ -7945,7 +8059,7 @@ static void voice_tx_close(radio_sm_t *sm, uint32_t now_ms)
+ 		bench_unkey(sm);
+ 		board.air->close();
+ 	}
+-	sm->m17_voice_open = false;
++	sm->m17_voice_open = sm->m17_ext_tx = sm->m17_sms_tx = false;
+ 	m17_voice_audio_stop();
+ 	bench_leave(sm, now_ms);
+ #if CONFIG_SCAN
+@@ -7954,12 +8068,15 @@ static void voice_tx_close(radio_sm_t *sm, uint32_t now_ms)
+ #endif
+ }
+ 
+-static void voice_start(radio_sm_t *sm, bool vox, uint32_t now_ms)
++static void voice_start(radio_sm_t *sm, uint8_t origin, uint32_t now_ms)
+ {
+ 	unsigned keys = m17_keys();
++	bool local = origin == VOICE_LOCAL, ext = origin == VOICE_EXTERNAL;
+ 	if (sm->m17_voice_open || sm->ptt || ptt_line_stuck() || !m17_vfo(sm) || !board.air ||
+ 	    !(board.air->fit(&m17_profile) & AIR_FIT_TX) ||
+-	    (vox ? keys != 0 : !sm->m17_voice_armed || !(keys & M17_PTT)))
++	    (local ? !sm->m17_voice_armed || !(keys & M17_PTT) : keys != 0) ||
++	    (ext && accessory_read() != ACCESSORY_PTT_DOWN) ||
++	    (origin == VOICE_VOX && sm->m17_ext_armed))
+ 		return;
+ 	sm->m17_voice_armed = false;
+ 	if (sm->m17_rx_open)
+@@ -7981,7 +8098,7 @@ static void voice_start(radio_sm_t *sm, bool vox, uint32_t now_ms)
+ 	if (reason == TXDENY_NONE && !m17_address_decode(cfg.source, callsign))
+ 		reason = TXDENY_M17_CALLSIGN;
+ 	if (reason != TXDENY_NONE) {
+-		if (!vox) {
++		if (local) {
+ 			sm->ptt = true;	// let the common PTT-up path clear the refusal
+ 			deny(sm, reason);
+ 		}
+@@ -7991,16 +8108,90 @@ static void voice_start(radio_sm_t *sm, bool vox, uint32_t now_ms)
+ 	if (!sm->air_bench)
+ 		return;
+ 	sm->m17_voice_finishing = false;
+-	sm->m17_data_tx = keys == (M17_ARM | M17_PTT);
+-	__atomic_store_n(&sm->m17_voice_done, false, __ATOMIC_RELEASE);
++	sm->m17_data_tx = local && keys == (M17_ARM | M17_PTT);
++	sm->m17_ext_tx = ext;
++	__atomic_store_n(&sm->m17_voice_event, 0, __ATOMIC_RELEASE);
+ 	sm->m17_voice_open = board.air->open(&m17_profile, voice_tx_event, sm);
+ 	if (sm->m17_voice_open && tx_check(sm) == TXDENY_NONE && m17_voice_tx_start(sm->m17_data_tx, &cfg) &&
+-	    m17_voice_tx_fill(board.air, false) && m17_keys() == keys)
+-		bench_key(sm, sm->view.power, sm->m17_data_tx ? 650 : 0, now_ms);
++	    m17_voice_tx_fill(board.air, false) && m17_keys() == keys &&
++	    (!ext || accessory_read() == ACCESSORY_PTT_DOWN))
++		bench_key(sm, sm->view.power, sm->m17_data_tx ? 650 : ext ? EXT_CAP_MS : 0, now_ms);
+ 	if (!sm->bench_keyed)
+ 		voice_tx_close(sm, now_ms);
+ }
+ 
++static void accessory_request(radio_sm_t *sm, int action, uint32_t now_ms)
++{
++	switch (action) {
++	case M17_EXT_ARM:
++		// A grounded line when the screen opens is never considered a press.
++		sm->m17_ext_armed = m17_vfo(sm) && !sm->view.scan && !sm->m17_voice_open &&
++				    accessory_read() == ACCESSORY_PTT_UP;
++		sm->m17_ext_low = false;
++		sm->m17_ext_armed_ms = now_ms;
++		break;
++	case M17_EXT_START:
++		accessory_poll(sm, now_ms);
++		if (sm->view.m17.accessory == M17_EXT_CONFIRM) {
++			sm->m17_ext_armed = false; // one explicit confirmation per over
++			voice_start(sm, VOICE_EXTERNAL, now_ms);
++		}
++		break;
++	case M17_EXT_DISARM:
++		sm->m17_ext_armed = false;
++		if (sm->m17_ext_tx)
++			voice_tx_close(sm, now_ms);
++		break;
++	default:
++		break;
++	}
++	accessory_poll(sm, now_ms);
++}
++
++static void sms_request(radio_sm_t *sm, uint32_t ticket, uint32_t now_ms)
++{
++	m17_outbox_t sms;
++	if (!take_sms(ticket, &sms))
++		return;
++	const radio_view_t *v = &sm->view;
++	if (now_ms - sms.queued_ms > SMS_QUEUE_MS || v->ch.rx_hz != sms.rx_hz || v->ch.tx_hz != sms.tx_hz ||
++	    v->channel_number != sms.channel || (v->vfo ? v->vfo_index : UINT8_MAX) != sms.vfo_index ||
++	    !m17_vfo(sm) || v->scan || v->state != RS_IDLE || sm->m17_voice_open || sm->ptt || m17_keys() ||
++	    ptt_line_stuck() || !board.air || !(board.air->fit(&m17_profile) & AIR_FIT_TX)) {
++		sms_notice(sm, M17_SMS_TX_REFUSED);
++		return;
++	}
++	if (sm->m17_rx_open)
++		m17_rx_close(sm, now_ms);
++	if (tx_check(sm) != TXDENY_NONE) {
++		sms_notice(sm, M17_SMS_TX_REFUSED);
++		return;
++	}
++	m17_config_t cfg;
++	char source[M17_CALL_MAX + 1];
++	m17_settings(sm, &cfg);
++	if (!m17_address_decode(cfg.source, source)) {
++		sms_notice(sm, M17_SMS_TX_REFUSED);
++		return;
++	}
++	memcpy(cfg.dest, sms.dest, sizeof cfg.dest);
++	bench_enter(sm, now_ms, true);
++	if (!sm->air_bench) {
++		sms_notice(sm, M17_SMS_TX_REFUSED);
++		return;
++	}
++	sm->m17_sms_tx = true;
++	sm->m17_data_tx = sm->m17_voice_finishing = false;
++	__atomic_store_n(&sm->m17_voice_event, 0, __ATOMIC_RELEASE);
++	sm->m17_voice_open = board.air->open(&m17_profile, voice_tx_event, sm);
++	if (sm->m17_voice_open && m17_sms_tx_start(sms.text, &cfg) && m17_voice_tx_fill(board.air, false) && !m17_keys())
++		bench_key(sm, v->power, SMS_TX_CAP_MS, now_ms);
++	if (!sm->bench_keyed) {
++		voice_tx_close(sm, now_ms);
++		sms_notice(sm, M17_SMS_TX_FAILED);
++	}
++}
++
+ static void voice_tx_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	bool timed_out = bench_tick(sm, now_ms);
+@@ -8009,19 +8200,28 @@ static void voice_tx_tick(radio_sm_t *sm, uint32_t now_ms)
+ 		voice_tx_close(sm, now_ms);
+ 		return;
+ 	}
++	hal_accessory_ptt_t ext = sm->m17_ext_tx ? accessory_read() : ACCESSORY_PTT_UP;
++	if (sm->m17_ext_tx && (ext == ACCESSORY_PTT_BLOCKED || ext == ACCESSORY_PTT_UNAVAILABLE)) {
++		voice_tx_close(sm, now_ms);
++		return;
++	}
+ 	bool vox = false;
+ #if CONFIG_VOX
+ 	vox = sm->vox_keyed;
+ #endif
+-	if (!sm->m17_data_tx && !vox && !(keys & M17_PTT) && !sm->m17_voice_finishing) {
++	bool held = sm->m17_ext_tx ? ext == ACCESSORY_PTT_DOWN : (keys & M17_PTT) != 0;
++	if (!sm->m17_data_tx && !sm->m17_sms_tx && !vox && !held && !sm->m17_voice_finishing) {
+ 		sm->m17_voice_finishing = true;
+ 		sm->m17_voice_release_ms = now_ms;
+ 	}
+-	if (!sm->bench_keyed || tx_held(sm) || ptt_line_stuck() ||
+-	    __atomic_load_n(&sm->m17_voice_done, __ATOMIC_ACQUIRE) ||
++	uint8_t event = __atomic_load_n(&sm->m17_voice_event, __ATOMIC_ACQUIRE);
++	if (!sm->bench_keyed || tx_held(sm) || ptt_line_stuck() || event || (sm->m17_sms_tx && (keys & M17_PTT)) ||
+ 	    (sm->m17_voice_finishing && now_ms - sm->m17_voice_release_ms > 650) ||
+ 	    !m17_voice_tx_fill(board.air, sm->m17_voice_finishing)) {
++		bool sms = sm->m17_sms_tx;
+ 		voice_tx_close(sm, now_ms);
++		if (sms)
++			sms_notice(sm, event == AIR_EV_TX_DONE && !timed_out ? M17_SMS_TX_SENT : M17_SMS_TX_FAILED);
+ 		if (timed_out && !sm->m17_data_tx && (keys & M17_PTT)) {
+ 			sm->ptt = true;	// display the timeout until the ordinary PTT-up path clears it
+ 			deny(sm, TXDENY_TIMEOUT);
+@@ -9559,6 +9759,14 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ {
+ 	sm->led_now = now_ms;
+ #if CONFIG_M17_VOICE
++	if (req->type == RREQ_M17_SEND) {
++		sms_request(sm, req->arg2, now_ms);
++		return;
++	}
++	if (req->type == RREQ_M17_ACCESSORY) {
++		accessory_request(sm, req->arg, now_ms);
++		return;
++	}
+ #if CONFIG_SCAN && CONFIG_DUAL_WATCH
+ 	if (req->type == RREQ_PTT && req->arg != 0 && dual_running(sm) &&
+ 	    !dual_here(sm, sm->dual_sel) && !sm->m17_voice_open && !sm->ptt && sm->view.state != RS_TX &&
+@@ -9577,7 +9785,7 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 				changed(sm);
+ 			} else
+ #endif
+-				voice_start(sm, false, now_ms);
++				voice_start(sm, VOICE_LOCAL, now_ms);
+ 		}
+ 		return;
+ 	}
+@@ -10130,7 +10338,7 @@ static void vox_poll(radio_sm_t *sm, uint32_t now_ms)
+ 		sm->vox_quiet_ms = 0;
+ #if CONFIG_M17_VOICE
+ 		if (sm->view.ch.mode == RADIO_MODE_M17) {
+-			voice_start(sm, true, now_ms);
++			voice_start(sm, VOICE_VOX, now_ms);
+ 			sm->vox_keyed = sm->m17_voice_open;
+ 		} else
+ #endif
+@@ -10596,6 +10804,7 @@ static void t3_kv_retry(radio_sm_t *sm)
+ void radio_sm_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+ #if CONFIG_M17_VOICE
++	accessory_poll(sm, now_ms);
+ 	if (sm->m17_voice_open) {
+ 		voice_tx_tick(sm, now_ms);
+ 		return;
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 4bc0cf71..a1bb282d 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -201,6 +201,7 @@ typedef enum {
+ 	RREQ_NXDN_SET,		// radio_task.c: the pending NXDN settings were copied (radio_nxdn_set_settings); applied here
+ 	// New request types go above
+ 
++	RREQ_M17_SEND, RREQ_M17_ACCESSORY,
+ 	RREQ_M17_LISTEN,	// start one receive-only USB diagnostic window
+ 	RREQ_COUNT		// KEEP LAST: sizes req_flags[] (radio_sm.c)
+ } radio_req_type_t;
+@@ -358,7 +359,10 @@ typedef struct {
+ #endif
+ #if CONFIG_M17_RX_TEST
+ #if CONFIG_M17_VOICE
+-	bool m17_voice_open, m17_data_tx, m17_voice_armed, m17_voice_done, m17_voice_finishing;
++	bool m17_voice_open, m17_data_tx, m17_voice_armed, m17_voice_finishing;
++	bool m17_sms_tx, m17_ext_tx, m17_ext_armed, m17_ext_low;
++	uint8_t m17_voice_event;
++	uint32_t m17_ext_armed_ms, m17_ext_low_ms;
+ #if CONFIG_VOX
+ 	bool m17_vox_wait_quiet;
+ #endif
+@@ -653,6 +657,10 @@ void radio_sm_satellite_update(radio_sm_t *sm, bool enabled, uint8_t record_inde
+ // The view as the screens and the debug link get it: during a roaming survey visit (a few hundred ms on another
+ // site, docs/spec/dmr-roaming.md 4.9) it still shows the site the radio returns to. radio_task.c applies it when it
+ // publishes
++#if CONFIG_M17_VOICE
++uint32_t radio_sm_m17_sms_stage(const char *text, const uint8_t dest[6], const radio_view_t *from, uint32_t now);
++void radio_sm_m17_sms_discard(uint32_t ticket);
++#endif
+ void radio_sm_shown_view(const radio_sm_t *sm, radio_view_t *v);
+ 
+ // Squelch thresholds for a level (exposed for the tests)
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index 29d82941..566d7f71 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -662,6 +662,25 @@ void radio_req_ptt(bool down) { post(RREQ_PTT, down, pdMS_TO_TICKS(50)); }
+ #if CONFIG_M17_PTT_TEST || CONFIG_M17_VOICE
+ void radio_req_ptt_local_test(bool down) { post(RREQ_PTT, down ? RADIO_PTT_LOCAL_TEST : 0, pdMS_TO_TICKS(50)); }
+ #endif
++#if CONFIG_M17_VOICE
++bool radio_req_m17_sms(const char *text, const uint8_t dest[6], const radio_view_t *from)
++{
++	uint32_t id = radio_sm_m17_sms_stage(text, dest, from, hal_millis());
++	if (!id)
++		return false;
++	const radio_req_t req = { .type = RREQ_M17_SEND, .arg2 = id };
++	if (requests != NULL && send(&req, pdMS_TO_TICKS(50)))
++		return true;
++	radio_sm_m17_sms_discard(id);
++	return false;
++}
++
++bool radio_req_m17_accessory(uint8_t action)
++{
++	const radio_req_t req = { .type = RREQ_M17_ACCESSORY, .arg = action };
++	return requests != NULL && send(&req, pdMS_TO_TICKS(50));
++}
++#endif
+ void radio_req_ptt_host(bool down) { post(RREQ_PTT, down ? 2 : 0, pdMS_TO_TICKS(50)); }
+ #if CONFIG_M17_RX_TEST
+ bool radio_req_m17_listen(void)
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index aefc1e39..700f715c 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -772,6 +772,26 @@ msgctxt "ZONE_TOAST_WAS_DELETED"
+ msgid "That zone was deleted"
+ msgstr "Esa zona fue borrada"
+ 
++#: core/ui/ui_app.c
++msgctxt "M17_TEXT_SENT"
++msgid "M17 text sent over RF"
++msgstr "Texto M17 emitido"
++
++#: core/ui/ui_app.c
++msgctxt "M17_TEXT_REFUSED"
++msgid "M17 text blocked"
++msgstr "Texto M17 bloqueado"
++
++#: core/ui/ui_app.c
++msgctxt "M17_TEXT_FAILED"
++msgid "M17 text transmission failed"
++msgstr "Falló el envío del texto M17"
++
++#: core/ui/ui_app.c
++msgctxt "M17_BANNER_TEXT"
++msgid "M17 text from "
++msgstr "Texto M17 de "
++
+ #: core/ui/ui_app.c
+ msgctxt "ROAM_TOAST_MOVED_TO"
+ msgid "Moved to "
+@@ -1787,6 +1807,11 @@ msgctxt "WHY_CONTACTS_NOT_IN_BUILD"
+ msgid "Contacts: not in this build"
+ msgstr "Contactos: no disponible"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_ROW_COMPOSE"
++msgid "New M17 text"
++msgstr "Nuevo texto M17"
++
+ #: core/ui/ui_menus.c
+ msgctxt "MSG_ROW_NEW_APRS"
+ msgid "New APRS message"
+@@ -2217,6 +2242,81 @@ msgctxt "M17_BAD_ADDRESS"
+ msgid "Use A-Z, 0-9, space, - / ."
+ msgstr "Usa A-Z, 0-9, espacio, - / ."
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_USE_CHANNEL"
++msgid "Select an M17 channel without scan"
++msgstr "Selecciona un canal M17 sin escaneo"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_ROW_SEND"
++msgid "Send M17 text"
++msgstr "Enviar texto M17"
++
++#: core/ui/ui_menus.c core/ui/ui_screens.c
++msgctxt "QUICK_VALUE_ALL"
++msgid "All"
++msgstr "Todos"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_EMPTY"
++msgid "Enter a message first"
++msgstr "Escribe un mensaje primero"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_CHANNEL_CHANGED"
++msgid "Channel changed. Start a new text."
++msgstr "Cambió el canal. Crea otro texto."
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_BUSY"
++msgid "M17 text not sent: radio busy"
++msgstr "Radio ocupada. Texto no enviado."
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_QUEUED"
++msgid "Sending M17 text"
++msgstr "Enviando texto M17"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_UNAVAILABLE"
++msgid "No accessory PTT input"
++msgstr "No hay entrada PTT externa"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_ARM_ROW"
++msgid "Release PTT, then arm"
++msgstr "Suelta PTT. Luego activa."
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_HOLD_ROW"
++msgid "Hold accessory PTT"
++msgstr "Mantén PTT externo"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_TX_ROW"
++msgid "OK to transmit"
++msgstr "OK para transmitir"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_RELEASE_ROW"
++msgid "Release PTT to stop"
++msgstr "Suelta PTT para parar"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_USB_ROW"
++msgid "Disconnect programming USB"
++msgstr "Desconecta el cable USB"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_LABEL_ACCESSORY"
++msgid "Accessory PTT"
++msgstr "PTT externo"
++
++#: core/ui/ui_menus.c
++msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
++msgid "OK choose  Back cancel"
++msgstr "OK elegir  Atrás cancelar"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_LABEL_LAST_TEXT"
+ msgid "Last M17 text"
+@@ -2247,20 +2347,20 @@ msgctxt "M17_LABEL_HEAR_ALL"
+ msgid "Hear all"
+ msgstr "Oír todo"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_LABEL_TX_VOICE"
++msgid "TX voice"
++msgstr "Modo de voz TX"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_VALUE_UNSET"
+ msgid "Not set"
+ msgstr "Sin configurar"
+ 
+-#: core/ui/ui_menus.c core/ui/ui_screens.c
+-msgctxt "QUICK_VALUE_ALL"
+-msgid "All"
+-msgstr "Todos"
+-
+ #: core/ui/ui_menus.c
+-msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
+-msgid "OK choose  Back cancel"
+-msgstr "OK elegir  Atrás cancelar"
++msgctxt "M17_VALUE_1600"
++msgid "1600 voice+data"
++msgstr "1600 voz+datos"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_ROW_NEW_FROM_CURRENT"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index d6480b28..3fa6fe6c 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -772,6 +772,26 @@ msgctxt "ZONE_TOAST_WAS_DELETED"
+ msgid "That zone was deleted"
+ msgstr "Zone supprimée"
+ 
++#: core/ui/ui_app.c
++msgctxt "M17_TEXT_SENT"
++msgid "M17 text sent over RF"
++msgstr "Texte M17 émis en RF"
++
++#: core/ui/ui_app.c
++msgctxt "M17_TEXT_REFUSED"
++msgid "M17 text blocked"
++msgstr "Texte M17 bloqué"
++
++#: core/ui/ui_app.c
++msgctxt "M17_TEXT_FAILED"
++msgid "M17 text transmission failed"
++msgstr "Échec de transmission du texte M17"
++
++#: core/ui/ui_app.c
++msgctxt "M17_BANNER_TEXT"
++msgid "M17 text from "
++msgstr "Texte M17 de "
++
+ #: core/ui/ui_app.c
+ msgctxt "ROAM_TOAST_MOVED_TO"
+ msgid "Moved to "
+@@ -1787,6 +1807,11 @@ msgctxt "WHY_CONTACTS_NOT_IN_BUILD"
+ msgid "Contacts: not in this build"
+ msgstr "Contacts indispo."
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_ROW_COMPOSE"
++msgid "New M17 text"
++msgstr "Nouveau texte M17"
++
+ #: core/ui/ui_menus.c
+ msgctxt "MSG_ROW_NEW_APRS"
+ msgid "New APRS message"
+@@ -2217,6 +2242,81 @@ msgctxt "M17_BAD_ADDRESS"
+ msgid "Use A-Z, 0-9, space, - / ."
+ msgstr "Utilisez A-Z, 0-9, espace, - / ."
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_USE_CHANNEL"
++msgid "Select an M17 channel without scan"
++msgstr "Choisir un canal M17 sans balayage"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_ROW_SEND"
++msgid "Send M17 text"
++msgstr "Envoyer le texte M17"
++
++#: core/ui/ui_menus.c core/ui/ui_screens.c
++msgctxt "QUICK_VALUE_ALL"
++msgid "All"
++msgstr "Tous"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_EMPTY"
++msgid "Enter a message first"
++msgstr "Écrire d'abord un message"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_CHANNEL_CHANGED"
++msgid "Channel changed. Start a new text."
++msgstr "Canal changé. Créer un nouveau texte."
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_BUSY"
++msgid "M17 text not sent: radio busy"
++msgstr "Radio occupée. Texte non envoyé."
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_QUEUED"
++msgid "Sending M17 text"
++msgstr "Envoi du texte M17"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_UNAVAILABLE"
++msgid "No accessory PTT input"
++msgstr "Pas de PTT externe"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_ARM_ROW"
++msgid "Release PTT, then arm"
++msgstr "Relâcher PTT puis armer"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_HOLD_ROW"
++msgid "Hold accessory PTT"
++msgstr "Maintenir le PTT externe"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_TX_ROW"
++msgid "OK to transmit"
++msgstr "OK pour émettre"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_RELEASE_ROW"
++msgid "Release PTT to stop"
++msgstr "Relâcher PTT pour arrêter"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_USB_ROW"
++msgid "Disconnect programming USB"
++msgstr "Débrancher le câble USB"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_LABEL_ACCESSORY"
++msgid "Accessory PTT"
++msgstr "PTT externe"
++
++#: core/ui/ui_menus.c
++msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
++msgid "OK choose  Back cancel"
++msgstr "OK choix  Ret annule"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_LABEL_LAST_TEXT"
+ msgid "Last M17 text"
+@@ -2247,20 +2347,20 @@ msgctxt "M17_LABEL_HEAR_ALL"
+ msgid "Hear all"
+ msgstr "Tout écouter"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_LABEL_TX_VOICE"
++msgid "TX voice"
++msgstr "Voix TX"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_VALUE_UNSET"
+ msgid "Not set"
+ msgstr "Non réglé"
+ 
+-#: core/ui/ui_menus.c core/ui/ui_screens.c
+-msgctxt "QUICK_VALUE_ALL"
+-msgid "All"
+-msgstr "Tous"
+-
+ #: core/ui/ui_menus.c
+-msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
+-msgid "OK choose  Back cancel"
+-msgstr "OK choix  Ret annule"
++msgctxt "M17_VALUE_1600"
++msgid "1600 voice+data"
++msgstr "1600 voix+données"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_ROW_NEW_FROM_CURRENT"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 7961ae73..b23e72e8 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -772,6 +772,26 @@ msgctxt "ZONE_TOAST_WAS_DELETED"
+ msgid "That zone was deleted"
+ msgstr "Quella zona è stata eliminata"
+ 
++#: core/ui/ui_app.c
++msgctxt "M17_TEXT_SENT"
++msgid "M17 text sent over RF"
++msgstr "Testo M17 trasmesso"
++
++#: core/ui/ui_app.c
++msgctxt "M17_TEXT_REFUSED"
++msgid "M17 text blocked"
++msgstr "Testo M17 bloccato"
++
++#: core/ui/ui_app.c
++msgctxt "M17_TEXT_FAILED"
++msgid "M17 text transmission failed"
++msgstr "Invio testo M17 fallito"
++
++#: core/ui/ui_app.c
++msgctxt "M17_BANNER_TEXT"
++msgid "M17 text from "
++msgstr "Testo M17 da "
++
+ #: core/ui/ui_app.c
+ msgctxt "ROAM_TOAST_MOVED_TO"
+ msgid "Moved to "
+@@ -1787,6 +1807,11 @@ msgctxt "WHY_CONTACTS_NOT_IN_BUILD"
+ msgid "Contacts: not in this build"
+ msgstr "Contatti: non in questa build"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_ROW_COMPOSE"
++msgid "New M17 text"
++msgstr "Nuovo testo M17"
++
+ #: core/ui/ui_menus.c
+ msgctxt "MSG_ROW_NEW_APRS"
+ msgid "New APRS message"
+@@ -2217,6 +2242,81 @@ msgctxt "M17_BAD_ADDRESS"
+ msgid "Use A-Z, 0-9, space, - / ."
+ msgstr "Usa A-Z, 0-9, spazio, - / ."
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_USE_CHANNEL"
++msgid "Select an M17 channel without scan"
++msgstr "Seleziona un canale M17 senza scansione"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_ROW_SEND"
++msgid "Send M17 text"
++msgstr "Invia testo M17"
++
++#: core/ui/ui_menus.c core/ui/ui_screens.c
++msgctxt "QUICK_VALUE_ALL"
++msgid "All"
++msgstr "Tutti"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_EMPTY"
++msgid "Enter a message first"
++msgstr "Scrivi prima un messaggio"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_CHANNEL_CHANGED"
++msgid "Channel changed. Start a new text."
++msgstr "Canale cambiato. Crea un nuovo testo."
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_BUSY"
++msgid "M17 text not sent: radio busy"
++msgstr "Radio occupata. Testo non inviato."
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_QUEUED"
++msgid "Sending M17 text"
++msgstr "Invio testo M17"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_UNAVAILABLE"
++msgid "No accessory PTT input"
++msgstr "Nessun ingresso PTT esterno"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_ARM_ROW"
++msgid "Release PTT, then arm"
++msgstr "Rilascia PTT, poi abilita"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_HOLD_ROW"
++msgid "Hold accessory PTT"
++msgstr "Tieni premuto il PTT esterno"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_TX_ROW"
++msgid "OK to transmit"
++msgstr "OK per trasmettere"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_RELEASE_ROW"
++msgid "Release PTT to stop"
++msgstr "Rilascia PTT per terminare"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_USB_ROW"
++msgid "Disconnect programming USB"
++msgstr "Scollega il cavo USB"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_LABEL_ACCESSORY"
++msgid "Accessory PTT"
++msgstr "PTT esterno"
++
++#: core/ui/ui_menus.c
++msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
++msgid "OK choose  Back cancel"
++msgstr "OK scegli  Indietro annulla"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_LABEL_LAST_TEXT"
+ msgid "Last M17 text"
+@@ -2247,20 +2347,20 @@ msgctxt "M17_LABEL_HEAR_ALL"
+ msgid "Hear all"
+ msgstr "Ascolta tutto"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_LABEL_TX_VOICE"
++msgid "TX voice"
++msgstr "Voce TX"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_VALUE_UNSET"
+ msgid "Not set"
+ msgstr "Non impostato"
+ 
+-#: core/ui/ui_menus.c core/ui/ui_screens.c
+-msgctxt "QUICK_VALUE_ALL"
+-msgid "All"
+-msgstr "Tutti"
+-
+ #: core/ui/ui_menus.c
+-msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
+-msgid "OK choose  Back cancel"
+-msgstr "OK scegli  Indietro annulla"
++msgctxt "M17_VALUE_1600"
++msgid "1600 voice+data"
++msgstr "1600 voce+dati"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_ROW_NEW_FROM_CURRENT"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 835661be..1f3bc7be 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -774,6 +774,26 @@ msgctxt "ZONE_TOAST_WAS_DELETED"
+ msgid "That zone was deleted"
+ msgstr "该区域已删除"
+ 
++#: core/ui/ui_app.c
++msgctxt "M17_TEXT_SENT"
++msgid "M17 text sent over RF"
++msgstr "M17消息已发射"
++
++#: core/ui/ui_app.c
++msgctxt "M17_TEXT_REFUSED"
++msgid "M17 text blocked"
++msgstr "禁止发送M17消息"
++
++#: core/ui/ui_app.c
++msgctxt "M17_TEXT_FAILED"
++msgid "M17 text transmission failed"
++msgstr "M17消息发送失败"
++
++#: core/ui/ui_app.c
++msgctxt "M17_BANNER_TEXT"
++msgid "M17 text from "
++msgstr "M17消息来自 "
++
+ #: core/ui/ui_app.c
+ msgctxt "ROAM_TOAST_MOVED_TO"
+ msgid "Moved to "
+@@ -1789,6 +1809,11 @@ msgctxt "WHY_CONTACTS_NOT_IN_BUILD"
+ msgid "Contacts: not in this build"
+ msgstr "联系人：本版本无"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_ROW_COMPOSE"
++msgid "New M17 text"
++msgstr "新建M17消息"
++
+ #: core/ui/ui_menus.c
+ msgctxt "MSG_ROW_NEW_APRS"
+ msgid "New APRS message"
+@@ -2219,6 +2244,81 @@ msgctxt "M17_BAD_ADDRESS"
+ msgid "Use A-Z, 0-9, space, - / ."
+ msgstr "可用 A-Z、0-9、空格、- / ."
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_USE_CHANNEL"
++msgid "Select an M17 channel without scan"
++msgstr "请选择M17信道，关闭扫描"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_ROW_SEND"
++msgid "Send M17 text"
++msgstr "发送M17消息"
++
++#: core/ui/ui_menus.c core/ui/ui_screens.c
++msgctxt "QUICK_VALUE_ALL"
++msgid "All"
++msgstr "全部"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_EMPTY"
++msgid "Enter a message first"
++msgstr "请先输入消息"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_CHANNEL_CHANGED"
++msgid "Channel changed. Start a new text."
++msgstr "信道已变，请新建消息"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_BUSY"
++msgid "M17 text not sent: radio busy"
++msgstr "电台忙，未发送M17消息"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_TEXT_QUEUED"
++msgid "Sending M17 text"
++msgstr "正在发送M17消息"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_UNAVAILABLE"
++msgid "No accessory PTT input"
++msgstr "无外接PTT"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_ARM_ROW"
++msgid "Release PTT, then arm"
++msgstr "松开PTT后启用"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_HOLD_ROW"
++msgid "Hold accessory PTT"
++msgstr "保持外接PTT"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_TX_ROW"
++msgid "OK to transmit"
++msgstr "按OK发射"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_RELEASE_ROW"
++msgid "Release PTT to stop"
++msgstr "松开PTT停止"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_USB_ROW"
++msgid "Disconnect programming USB"
++msgstr "断开USB连接"
++
++#: core/ui/ui_menus.c
++msgctxt "M17_LABEL_ACCESSORY"
++msgid "Accessory PTT"
++msgstr "外接PTT"
++
++#: core/ui/ui_menus.c
++msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
++msgid "OK choose  Back cancel"
++msgstr "OK 选  返回取消"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_LABEL_LAST_TEXT"
+ msgid "Last M17 text"
+@@ -2249,20 +2349,20 @@ msgctxt "M17_LABEL_HEAR_ALL"
+ msgid "Hear all"
+ msgstr "全接收"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_LABEL_TX_VOICE"
++msgid "TX voice"
++msgstr "发射语音"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_VALUE_UNSET"
+ msgid "Not set"
+ msgstr "未设置"
+ 
+-#: core/ui/ui_menus.c core/ui/ui_screens.c
+-msgctxt "QUICK_VALUE_ALL"
+-msgid "All"
+-msgstr "全部"
+-
+ #: core/ui/ui_menus.c
+-msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
+-msgid "OK choose  Back cancel"
+-msgstr "OK 选  返回取消"
++msgctxt "M17_VALUE_1600"
++msgid "1600 voice+data"
++msgstr "1600语音+数据"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_ROW_NEW_FROM_CURRENT"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 93456147..238af478 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -18,6 +18,7 @@
+ #include "ui_nav.h"
+ #include "ui_svc.h"
+ #if CONFIG_M17_VOICE
++#include "m17/m17_rx.h"
+ #include "settings/settings.h"
+ #endif
+ #include "ui_svc_aprs.h"
+@@ -150,7 +151,7 @@ static void update_focus_target(void)
+ 		ui_svc_focus_target(0, false);
+ }
+ 
+-#if CONFIG_BACKLIGHT_TEST || CONFIG_SATELLITE_TLE
++#if CONFIG_BACKLIGHT_TEST || CONFIG_SATELLITE_TLE || CONFIG_M17_VOICE
+ // Screens from the top down to stack level `from` leave the stack: each runs its leave hook (the backlight tests give
+ // the light back)
+ static void left(uint8_t from)
+@@ -808,6 +809,10 @@ static void banner_open(void)
+ 	b->kind = UI_BANNER_NONE;
+ 	if (kind == UI_BANNER_MESSAGE)
+ 		ui_push(SCR_MESSAGE, msg);
++#if CONFIG_M17_VOICE
++	else if (kind == UI_BANNER_M17_MESSAGE)
++		ui_push(SCR_M17_SMS, msg);
++#endif
+ #if CONFIG_ZONE_SHARE
+ 	else if (kind == UI_BANNER_ZONE_OFFER)
+ 		ui_push(SCR_OFFER, 0);
+@@ -1975,8 +1980,16 @@ static uint32_t roams_seen;	// radio_view_t.roam.roams last tick (a change: "Mov
+ static bool roams_known;
+ #endif
+ 
++#if CONFIG_M17_VOICE
++static uint32_t m17_seen;
++static uint8_t m17_tx_seen;
++#endif
++
+ void ui_app_init(void)
+ {
++#if CONFIG_M17_VOICE
++	m17_seen = m17_tx_seen = 0;
++#endif
+ #if CONFIG_DMR_ROAMING
+ 	roams_known = false;
+ #endif
+@@ -2219,7 +2232,8 @@ void ui_app_key(const input_event_t *ev)
+ 	// Long * locks only from Home (principles 3): in a menu it would lock the keys mid-task, and in text entry a slow *
+ 	// is a delete. It unlocks from anywhere (auto lock can lock with a menu open)
+ 	bool typing = stack[sp].scr == SCR_TEXT || stack[sp].scr == SCR_APRS_TO ||
+-		stack[sp].scr == SCR_MESSAGE_TEXT || stack[sp].scr == SCR_M17_ADDR;
++		stack[sp].scr == SCR_MESSAGE_TEXT || stack[sp].scr == SCR_M17_ADDR ||
++		stack[sp].scr == SCR_M17_TO || stack[sp].scr == SCR_M17_BODY;
+ 	bool lock_key = has_quick_key ? (ev->action == ACT_QUICK && ev->gesture == GESTURE_LONG && (sp == 0 || ui_st.locked)) :
+ 		(ev->action == ACT_BACK && ev->gesture == GESTURE_LONG && ui_st.locked);
+ 	// A side key set to key lock (keyassign.h) locks and unlocks on a press or a long press, as long QUICK does
+@@ -2678,6 +2692,33 @@ bool ui_app_tick(const radio_view_t *v, uint32_t now_ms)
+ 	if (ui_st.entry && (now - entry_last >= ENTRY_TIMEOUT_MS || !view->vfo))
+ 		entry_cancel();
+ 	uint16_t unread = ui_svc_msg_unread();
++#if CONFIG_M17_VOICE
++	unread += m17_sms_unread();
++	if (m17_tx_seen != v->m17.sms_serial) {
++		m17_tx_seen = v->m17.sms_serial;
++		ui_toast(v->m17.sms_result == M17_SMS_TX_SENT ? TR(M17_TEXT_SENT, "M17 text sent over RF") :
++			 v->m17.sms_result == M17_SMS_TX_REFUSED ? TR(M17_TEXT_REFUSED, "M17 text blocked") :
++			 TR(M17_TEXT_FAILED, "M17 text transmission failed"));
++	}
++	uint32_t m17_id = m17_sms_latest();
++	if (m17_id != m17_seen && !ui_st.banner.hold) {
++		static m17_sms_t sms; // don't add a packet copy to the UI task's drawing stack
++		if (m17_sms_get(m17_id, &sms, false)) {
++			char title[UI_BANNER_TEXT], from[M17_CALL_MAX + 1];
++			sbuf_t sb;
++			sb_init(&sb, title, sizeof title);
++			sb_str(&sb, TR(M17_BANNER_TEXT, "M17 text from "));
++			sb_str(&sb, m17_address_decode(sms.source, from) ? from : "?");
++			banner(UI_BANNER_M17_MESSAGE, false, 0, title, sms.text);
++			ui_st.banner.msg = (uint16_t)m17_id;
++			m17_seen = m17_id;
++			if (ui_st.message_tone)
++				ui_svc_beep(UI_BEEP_MESSAGE);
++			vibrate(UI_VIBE_MESSAGE);
++			dirty = true;
++		}
++	}
++#endif
+ 	aprs_view_t aprs_view;
+ 	if (ui_svc_aprs_view(&aprs_view))
+ 		unread += aprs_view.unread;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 0c41e03f..cd4dcf53 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -23,6 +23,7 @@
+ #include "config.h"
+ #if CONFIG_M17_VOICE
+ #include "m17/m17_rx.h"
++#include "m17/m17_voice.h"
+ #include "settings/settings.h"
+ #endif
+ #include "hal_time.h"
+@@ -745,9 +746,27 @@ static bool aprs_new_available(void)
+ #endif
+ }
+ 
++#if CONFIG_M17_VOICE
++static void m17_compose_open(const uint8_t *dest);
++
++static uint16_t msgs_m17_compose(void)
++{
++	return ui_view()->ch.mode == RADIO_MODE_M17;
++}
++#endif
++
++static uint16_t msgs_m17_count(void)
++{
++#if CONFIG_M17_VOICE
++	return msgs_m17_compose() + m17_sms_count();
++#else
++	return 0;
++#endif
++}
++
+ static uint16_t msgs_count(void)
+ {
+-	return ui_svc_msg_count() + ui_svc_aprs_msg_count() + (aprs_new_available() ? 1u : 0u);
++	return msgs_m17_count() + ui_svc_msg_count() + ui_svc_aprs_msg_count() + (aprs_new_available() ? 1u : 0u);
+ }
+ 
+ // Both inboxes are newest first. Merge their small RAM lists by age for the shared Messages screen.
+@@ -781,6 +800,29 @@ static bool msg_row(uint16_t row, bool *aprs, uint16_t *index)
+ 
+ static void msgs_item(uint16_t i, ui_item_t *it)
+ {
++#if CONFIG_M17_VOICE
++	if (i < msgs_m17_count()) {
++		if (i < msgs_m17_compose()) {
++			str_copy(it->label, sizeof it->label, TR(M17_ROW_COMPOSE, "New M17 text"));
++			return;
++		}
++		static m17_sms_t sms;
++		char from[M17_CALL_MAX + 1];
++		if (!m17_sms_get(m17_sms_latest() - (i - msgs_m17_compose()), &sms, false))
++			return;
++		sbuf_t sb;
++		sb_init(&sb, it->label, sizeof it->label);
++		sb_str(&sb, "M17 ");
++		sb_str(&sb, m17_address_decode(sms.source, from) ? from : "?");
++		sb_str(&sb, ": ");
++		sb_str(&sb, sms.text);
++		it->flags |= UI_ITEM_PREVIEW;
++		if (sms.unread)
++			it->flags |= UI_ITEM_WARN;
++		return;
++	}
++	i -= msgs_m17_count();
++#endif
+ 	uint16_t dmr_count = ui_svc_msg_count();
+ 	uint16_t aprs_count = ui_svc_aprs_msg_count();
+ 	if (aprs_new_available() && i == dmr_count + aprs_count) {
+@@ -828,6 +870,17 @@ static void msgs_item(uint16_t i, ui_item_t *it)
+ static void msgs_select(uint16_t i, bool hold)
+ {
+ 	(void)hold;
++#if CONFIG_M17_VOICE
++	if (i < msgs_m17_compose()) {
++		m17_compose_open(NULL);
++		return;
++	}
++	if (i < msgs_m17_count()) {
++		ui_push(SCR_M17_SMS, (uint16_t)(m17_sms_latest() - (i - msgs_m17_compose())));
++		return;
++	}
++	i -= msgs_m17_count();
++#endif
+ 	if (aprs_new_available() && i == ui_svc_msg_count() + ui_svc_aprs_msg_count())
+ 		ui_aprs_compose("");
+ 	else {
+@@ -851,6 +904,17 @@ static void msg_target_of(uint16_t i, ui_target_t *t)
+ 
+ static void msgs_context(uint16_t i)
+ {
++#if CONFIG_M17_VOICE
++	if (i < msgs_m17_compose())
++		return;
++	if (i < msgs_m17_count()) {
++		static m17_sms_t sms;
++		if (m17_sms_get(m17_sms_latest() - (i - msgs_m17_compose()), &sms, false))
++			m17_compose_open(sms.source);
++		return;
++	}
++	i -= msgs_m17_count();
++#endif
+ 	bool aprs;
+ 	uint16_t index;
+ 	if (!msg_row(i, &aprs, &index))
+@@ -2161,8 +2225,13 @@ static void text_open(char *target, uint8_t max, uint8_t screen)
+ 	text_prefix = screen == SCR_MESSAGE_TEXT ? TEXT_MESSAGE :
+ 		screen == SCR_APRS_TO ? TEXT_CALLSIGN : TEXT_NAME;
+ #if CONFIG_M17_VOICE
+-	if (screen == SCR_M17_ADDR)
+-		text_prefix = m17_is_destination ? TEXT_M17_DEST : TEXT_CALLSIGN;
++	if (screen == SCR_M17_ADDR || screen == SCR_M17_TO)
++		text_prefix = screen == SCR_M17_TO || m17_is_destination ? TEXT_M17_DEST : TEXT_CALLSIGN;
++	if (screen == SCR_M17_BODY) {
++		text_prefix = TEXT_MESSAGE;
++		text_buf = message_buffer;
++		text_max = max;
++	}
+ #endif
+ #if CONFIG_SATELLITE_TLE
+ 	if (screen == SCR_SATELLITE_TEXT)
+@@ -2312,10 +2381,10 @@ static void text_draw(void)
+ 	} while (start_char < text_len + 1);
+ 
+ 	// TRN only marks the text for the catalog: tr() translates it where it is shown (list_draw did this before)
+-	if (ui_frame()->scr == SCR_M17_ADDR) {
++	if (ui_frame()->scr == SCR_M17_ADDR || ui_frame()->scr == SCR_M17_TO) {
+ 		ui_draw_hint(TR(M17_HINT_EDITOR, TEXT_ALT_OPEN "* delete  # ABC/123  OK save"
+ 				TEXT_ALT_NEXT "* del  # mode  OK" TEXT_ALT_CLOSE), false);
+-	} else if (text_prefix != TEXT_MESSAGE)
++	} else if (text_prefix != TEXT_MESSAGE || ui_frame()->scr == SCR_M17_BODY)
+ 		ui_draw_hint(tr(TRN(TEXT_HINT_KEEP, TEXT_ALT_OPEN "Back delete  # ABC/123/abc  OK keep" TEXT_ALT_NEXT "Back del  # mode  OK" TEXT_ALT_CLOSE)), false);
+ 	else
+ 		ui_draw_hint(tr(TRN(TEXT_HINT_SEND, TEXT_ALT_OPEN "Back delete  # ABC/123/abc  OK send" TEXT_ALT_NEXT "Back del  # mode  OK" TEXT_ALT_CLOSE)), false);
+@@ -2330,7 +2399,7 @@ static bool text_key_fn(const input_event_t *ev)
+ 	uint32_t now = hal_millis();
+ 	if (ev->action >= ACT_DIGIT_0 && ev->action <= ACT_DIGIT_9 && press) {
+ 		int8_t k = (int8_t)(ev->action - ACT_DIGIT_0);
+-		const char *set = ui_frame()->scr == SCR_M17_ADDR && k == 0 ? "0 -/." : keys[k];
++		const char *set = (ui_frame()->scr == SCR_M17_ADDR || ui_frame()->scr == SCR_M17_TO) && k == 0 ? "0 -/." : keys[k];
+ 		if (text_mode == TEXT_DIGITS || ev->gesture == GESTURE_LONG) {
+ 			text_append((char)('0' + k));	// 123, or a held digit: the digit itself
+ 			text_key = -1;
+@@ -2367,7 +2436,7 @@ static bool text_key_fn(const input_event_t *ev)
+ 		return true;
+ 	}
+ 	if (ev->action == ACT_CONTEXT && ev->gesture == GESTURE_PRESS) {
+-		text_mode = (uint8_t)((text_mode + 1u) % (ui_frame()->scr == SCR_M17_ADDR ? 2u : TEXT_MODES));
++		text_mode = (uint8_t)((text_mode + 1u) % ((ui_frame()->scr == SCR_M17_ADDR || ui_frame()->scr == SCR_M17_TO) ? 2u : TEXT_MODES));
+ 		text_key = -1;	// the next key starts a new character
+ 		ui_dirty();
+ 		return true;
+@@ -2446,16 +2515,153 @@ static const ui_scr_def_t m17_addr_screen = {
+ 	.name = "m17-address", .key = text_key_fn, .enter = text_enter, .draw = text_draw,
+ };
+ 
++static char m17_to[M17_CALL_MAX + 1], m17_body[M17_TX_TEXT_MAX + 1];
++static uint32_t m17_draft_rx, m17_draft_tx;
++static uint16_t m17_draft_memory;
++static uint8_t m17_draft_vfo;
++
++static uint8_t m17_view_vfo(const radio_view_t *v) { return v->vfo ? v->vfo_index : UINT8_MAX; }
++
++static void m17_compose_open(const uint8_t *reply)
++{
++	const radio_view_t *v = ui_view();
++	if (v->ch.mode != RADIO_MODE_M17 || v->scan) {
++		ui_toast(TR(M17_TEXT_USE_CHANNEL, "Select an M17 channel without scan"));
++		return;
++	}
++	m17_config_t cfg;
++	settings_m17_read(&cfg);
++	const uint8_t *dest = reply ? reply : v->ch.kind == CODEPLUG_KIND_M17 ? v->m17.tx_dest : cfg.dest;
++	m17_address_decode(dest, m17_to);
++	m17_body[0] = 0;
++	m17_draft_rx = v->ch.rx_hz;
++	m17_draft_tx = v->ch.tx_hz;
++	m17_draft_memory = v->channel_number;
++	m17_draft_vfo = m17_view_vfo(v);
++	ui_push(SCR_M17_COMPOSE, 0);
++}
++
++enum { M17_TO, M17_BODY, M17_SEND, M17_COMPOSE_ROWS };
++
++static uint16_t m17_compose_count(void) { return M17_COMPOSE_ROWS; }
++static void m17_compose_item(uint16_t i, ui_item_t *it)
++{
++	static const tr_id_t labels[] = { TRN(M17_LABEL_DEST, "Destination"),
++		TRN(WORD_MESSAGE, "Message"), TRN(M17_ROW_SEND, "Send M17 text") };
++	str_copy(it->label, sizeof it->label, tr(labels[i]));
++	if (i == M17_TO)
++		str_copy(it->value, sizeof it->value, m17_to[0] ? m17_to : TR(QUICK_VALUE_ALL, "All"));
++	else if (i == M17_BODY)
++		str_copy(it->value, sizeof it->value, m17_body);
++	else {
++		sbuf_t b;
++		sb_init(&b, it->value, sizeof it->value);
++		sb_freq(&b, m17_draft_tx);
++		if (!m17_body[0])
++			it->flags |= UI_ITEM_DIM;
++	}
++}
++
++static void m17_compose_select(uint16_t i, bool hold)
++{
++	(void)hold;
++	if (i == M17_TO) {
++		text_open(m17_to, M17_CALL_MAX, SCR_M17_TO);
++	} else if (i == M17_BODY) {
++		text_open(m17_body, M17_TX_TEXT_MAX, SCR_M17_BODY);
++	} else {
++		uint8_t dest[M17_ADDR_BYTES] = {0};
++		if (m17_to[0] && !m17_address_encode(m17_to, dest)) {
++			ui_toast(TR(M17_BAD_ADDRESS, "Use A-Z, 0-9, space, - / ."));
++			return;
++		}
++		if (!m17_body[0]) {
++			ui_toast(TR(M17_TEXT_EMPTY, "Enter a message first"));
++			return;
++		}
++		const radio_view_t *v = ui_view();
++		if (v->ch.mode != RADIO_MODE_M17 || v->scan || v->ch.rx_hz != m17_draft_rx ||
++		    v->ch.tx_hz != m17_draft_tx || v->channel_number != m17_draft_memory ||
++		    m17_view_vfo(v) != m17_draft_vfo) {
++			ui_pop();
++			ui_toast(TR(M17_TEXT_CHANNEL_CHANGED, "Channel changed. Start a new text."));
++			return;
++		}
++		if (!radio_req_m17_sms(m17_body, dest, v)) {
++			ui_toast(TR(M17_TEXT_BUSY, "M17 text not sent: radio busy"));
++			return;
++		}
++		ui_pop();
++		ui_toast(TR(M17_TEXT_QUEUED, "Sending M17 text"));
++	}
++}
++
++static const ui_scr_def_t m17_compose_screen = {
++	.name = "m17-compose", .flags = SF_LIST | SF_FIELD, .prefix = TRN(M17_ROW_COMPOSE, "New M17 text"),
++	.count = m17_compose_count, .item = m17_compose_item, .select = m17_compose_select,
++};
++
++static const ui_scr_def_t m17_body_screen = {
++	.name = "m17-body", .key = text_key_fn, .enter = text_enter, .draw = text_draw,
++};
++
++static const ui_scr_def_t m17_to_screen = {
++	.name = "m17-to", .key = text_key_fn, .enter = text_enter, .draw = text_draw,
++};
++
++static uint16_t m17_accessory_count(void) { return 1; }
++
++static void m17_accessory_item(uint16_t i, ui_item_t *it)
++{
++	const char *text;
++	switch (ui_view()->m17.accessory) {
++	case M17_EXT_NONE: text = TR(M17_EXT_UNAVAILABLE, "No accessory PTT input"); break;
++	case M17_EXT_IDLE: text = TR(M17_EXT_ARM_ROW, "Release PTT, then arm"); break;
++	case M17_EXT_ARMED: text = TR(M17_EXT_HOLD_ROW, "Hold accessory PTT"); break;
++	case M17_EXT_CONFIRM: text = TR(M17_EXT_TX_ROW, "OK to transmit"); break;
++	case M17_EXT_TX: text = TR(M17_EXT_RELEASE_ROW, "Release PTT to stop"); break;
++	default: text = TR(M17_EXT_USB_ROW, "Disconnect programming USB"); break;
++	}
++	str_copy(it->label, sizeof it->label, text);
++	(void)i;
++}
++
++static void m17_accessory_select(uint16_t i, bool hold)
++{
++	(void)i;
++	(void)hold;
++	uint8_t state = ui_view()->m17.accessory;
++	if (state == M17_EXT_CONFIRM)
++		(void)radio_req_m17_accessory(M17_EXT_START);
++	else if (state == M17_EXT_IDLE)
++		(void)radio_req_m17_accessory(M17_EXT_ARM);
++}
++
++static void m17_accessory_enter(void) { (void)radio_req_m17_accessory(M17_EXT_ARM); }
++static void m17_accessory_leave(void) { (void)radio_req_m17_accessory(M17_EXT_DISARM); }
++
++static const ui_scr_def_t m17_accessory_screen = {
++	.name = "m17-accessory", .flags = SF_LIST, .prefix = TRN(M17_LABEL_ACCESSORY, "Accessory PTT"),
++	.hint = TRN(HINT_OK_CHOOSE_BACK_CANCELS, "OK choose  Back cancel"),
++	.count = m17_accessory_count, .item = m17_accessory_item, .select = m17_accessory_select,
++	.enter = m17_accessory_enter, .leave = m17_accessory_leave,
++};
++
+ enum { M17_SMS_COLS = 15 };
+ static m17_sms_t m17_sms;
+ 
+ static void m17_sms_enter(void)
+ {
+-	if (!m17_sms_snapshot(&m17_sms))
++	uint32_t id = m17_sms_latest();
++	if (ui_frame()->arg) {
++		// Reconstruct the full, recent ID carried by a 16-bit screen argument.
++		id -= (uint16_t)(id - ui_frame()->arg);
++	}
++	if (!m17_sms_get(id, &m17_sms, true))
+ 		m17_sms = (m17_sms_t){0};
+ }
+ 
+-static uint16_t m17_sms_count(void)
++static uint16_t m17_sms_rows(void)
+ {
+ 	unsigned n = strlen(m17_sms.text);
+ 	return n ? 1 + (n + M17_SMS_COLS - 1) / M17_SMS_COLS + m17_sms.truncated : 0;
+@@ -2480,7 +2686,7 @@ static void m17_sms_item(uint16_t i, ui_item_t *it)
+ static const ui_scr_def_t m17_sms_screen = {
+ 	.name = "m17-sms", .flags = SF_LIST, .prefix = TRN(M17_LABEL_LAST_TEXT, "Last M17 text"),
+ 	.empty = TRN(M17_NO_TEXT, "No M17 text received"),
+-	.enter = m17_sms_enter, .count = m17_sms_count, .item = m17_sms_item,
++	.enter = m17_sms_enter, .count = m17_sms_rows, .item = m17_sms_item,
+ };
+ 
+ static uint16_t m17_contacts_count(void) { return SETTINGS_M17_CONTACTS; }
+@@ -2546,7 +2752,7 @@ static const ui_scr_def_t m17_contacts_screen = {
+ 	.select = m17_contacts_select, .context = m17_contacts_clear,
+ };
+ 
+-enum { M17_CS, M17_DST, M17_CAN, M17_CHECK, M17_HEAR_ALL, M17_LAST_TEXT, M17_CONTACTS, M17_ROWS };
++enum { M17_CS, M17_DST, M17_CAN, M17_CHECK, M17_HEAR_ALL, M17_LAST_TEXT, M17_CONTACTS, M17_TX_VOICE, M17_ACCESSORY, M17_ROWS };
+ static bool m17_can_edit;
+ static uint8_t m17_can_pending;
+ static void m17_setup_enter(void) { m17_can_edit = false; }
+@@ -2556,7 +2762,8 @@ static void m17_setup_item(uint16_t i, ui_item_t *it)
+ {
+ 	static const tr_id_t labels[] = { TRN(TEXT_TITLE_CALLSIGN, "Callsign"), TRN(M17_LABEL_DEST, "Destination"),
+ 		TRX(M17_LABEL_CAN, "CAN"), TRN(M17_LABEL_RX_CHECK, "CAN RX check"), TRN(M17_LABEL_HEAR_ALL, "Hear all"),
+-		TRN(M17_LABEL_LAST_TEXT, "Last M17 text"), TRN(TITLE_CONTACTS, "Contacts") };
++		TRN(M17_LABEL_LAST_TEXT, "Last M17 text"), TRN(TITLE_CONTACTS, "Contacts"),
++		TRN(M17_LABEL_TX_VOICE, "TX voice"), TRN(M17_LABEL_ACCESSORY, "Accessory PTT") };
+ 	m17_config_t cfg;
+ 	char addr[M17_CALL_MAX + 1];
+ 	settings_m17_read(&cfg);
+@@ -2577,6 +2784,8 @@ static void m17_setup_item(uint16_t i, ui_item_t *it)
+ 		sb_u32(&b, m17_can_edit ? m17_can_pending : cfg.can & M17_CAN_MAX, 1);
+ 		if (m17_can_edit)
+ 			it->flags |= UI_ITEM_EDIT;
++	} else if (i == M17_TX_VOICE) {
++		sb_str(&b, cfg.tx_1600 == 1 ? TR(M17_VALUE_1600, "1600 voice+data") : "3200");
+ 	} else if (i < M17_LAST_TEXT) {
+ 		bool on = i == M17_CHECK ? cfg.rx_check != 0 : m17_hear_all(&cfg);
+ 		sb_str(&b, on ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
+@@ -2601,9 +2810,16 @@ static void m17_setup_select(uint16_t i, bool hold)
+ 		ui_push(SCR_M17_SMS, 0);
+ 	} else if (i == M17_CONTACTS) {
+ 		ui_push(SCR_M17_CONTACTS, 0);
++	} else if (i == M17_ACCESSORY) {
++		if (ui_view()->ch.mode != RADIO_MODE_M17 || ui_view()->scan)
++			ui_toast(TR(M17_TEXT_USE_CHANNEL, "Select an M17 channel without scan"));
++		else
++			ui_push(SCR_M17_ACCESSORY, 0);
+ 	} else {
+ 		settings_t *st = settings_begin();
+-		if (i == M17_CHECK)
++		if (i == M17_TX_VOICE)
++			st->m17.tx_1600 = st->m17.tx_1600 != 1;
++		else if (i == M17_CHECK)
+ 			st->m17.rx_check = !st->m17.rx_check;
+ 		else
+ 			st->m17.hear_all = !m17_hear_all(&st->m17);
+@@ -8615,6 +8831,8 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ #if CONFIG_M17_VOICE
+ 	[SCR_M17_SETUP] = &m17_setup_screen, [SCR_M17_ADDR] = &m17_addr_screen,
+ 	[SCR_M17_SMS] = &m17_sms_screen, [SCR_M17_CONTACTS] = &m17_contacts_screen,
++	[SCR_M17_COMPOSE] = &m17_compose_screen, [SCR_M17_BODY] = &m17_body_screen,
++	[SCR_M17_TO] = &m17_to_screen, [SCR_M17_ACCESSORY] = &m17_accessory_screen,
+ #endif
+ 	[SCR_DMR_ID] = &dmr_id_screen,
+ 	[SCR_CP_FOREIGN] = &cpf_screen,
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index 7c2a9b9c..d27c7819 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -33,6 +33,7 @@ typedef enum {
+ 	SCR_CHZONES,			// the channel editor's Zones: in which zones the channel is (arg = its number)
+ 	SCR_M17_SETUP,
+ 	SCR_M17_ADDR, SCR_M17_SMS, SCR_M17_CONTACTS,
++	SCR_M17_COMPOSE, SCR_M17_BODY, SCR_M17_TO, SCR_M17_ACCESSORY,
+ 	SCR_DMR_ID,			// the radio's own DMR ID (Settings > My radio)
+ 	SCR_REF_TRIM,			// the reference trim (Settings > Advanced > Freq trim)
+ 	SCR_GPS,			// Tools > Position's pages (CONFIG_GPS_SKY): status, sky, signal, grid
+@@ -119,7 +120,7 @@ typedef struct {
+ 	bool (*key)(const input_event_t *ev);		// screen keys before the list's own (true: used)
+ 	void (*draw)(void);				// own drawing instead of the list
+ 	void (*enter)(void);				// on push
+-#if CONFIG_BACKLIGHT_TEST || CONFIG_SATELLITE_TLE
++#if CONFIG_BACKLIGHT_TEST || CONFIG_SATELLITE_TLE || CONFIG_M17_VOICE
+ 	void (*leave)(void);				// on leaving the stack (BACK, Home, replaced)
+ #endif
+ 	const ui_filter_def_t *filter;			// SF_FILTER: the rows before filtering (NULL: not a filtered list)
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index e33dcded..3a195b9e 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -3126,7 +3126,7 @@ void ui_draw_banner(const ui_state_t *s)
+ 	} else {
+ 		nt = wrap_lines(f, bn->title, w - 4, 2, title, false);
+ 	}
+-	int nx = bn->text[0] ? wrap_lines(f, bn->text, w - 4, 2, text, bn->kind == UI_BANNER_MESSAGE) : 0;
++	int nx = bn->text[0] ? wrap_lines(f, bn->text, w - 4, 2, text, (bn->kind == UI_BANNER_MESSAGE || bn->kind == UI_BANNER_M17_MESSAGE)) : 0;
+ 	int pad = gfx_height() >= UI_TALL_PX ? 2 : 1;
+ 	int h = (nt + nx + 1) * f->h + 2 * pad;
+ 	int y = L->hint_y - h;
+@@ -3145,7 +3145,7 @@ void ui_draw_banner(const ui_state_t *s)
+ 		gfx_text(f, 2, ty, title[i], gfx_bpp() == 1 ? fg : bn->warn ? ui_col.warn : ui_col.fg);
+ 	for (int i = 0; i < nx; i++, ty += f->h)
+ 		gfx_text(f, 2, ty, text[i], fg);
+-	const char *act = (bn->kind == UI_BANNER_MESSAGE || bn->kind == UI_BANNER_ZONE_OFFER || bn->kind == UI_BANNER_APRS_MESSAGE) ?
++	const char *act = (bn->kind == UI_BANNER_MESSAGE || bn->kind == UI_BANNER_M17_MESSAGE || bn->kind == UI_BANNER_ZONE_OFFER || bn->kind == UI_BANNER_APRS_MESSAGE) ?
+ 		TR(BANNER_HINT_OPEN, "# Open") :
+ 		(bn->kind == UI_BANNER_CALL_ALERT || bn->kind == UI_BANNER_PRIVATE) ?
+ 			TR(BANNER_HINT_ACTIONS, "# Actions") : TR(BANNER_HINT_HIDE, "Back hide");
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index ffdd98f3..3dc36739 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -31,6 +31,7 @@ typedef enum {
+ 	UI_BANNER_RESULT,	// result of something we sent (radio check answered, message delivered, ...)
+ 	UI_BANNER_INFO,		// anything else ("Hotspot started by host. Back to stop.")
+ 	UI_BANNER_ZONE_OFFER,	// another radio offers a zone or channel: CONTEXT opens the offer
++	UI_BANNER_M17_MESSAGE,	// M17 packet message, opened from the banner or Messages
+ 	UI_BANNER_APRS_MESSAGE,	// APRS message addressed to us: CONTEXT opens the APRS messages screen
+ } ui_banner_kind_t;
+ 
+diff --git a/docs/spec/settings-store.md b/docs/spec/settings-store.md
+index 02a936a7..233a2c89 100644
+--- a/docs/spec/settings-store.md
++++ b/docs/spec/settings-store.md
+@@ -158,7 +158,7 @@ callsign. The own DMR ID is always the codeplug's.
+ | APRS-IS client | `aprsis_ip` (the server's IPv4 address, 0 = off; appended for tcp), `aprsis_port` (0 = 14580; in the old `reserved5`), `aprsis_range_km` (the filter `m/<km>`, 0 = none; in the old `reserved3`) (`tcp-services.md` 7) |
+ | control station | `net_link_ip` (the radio's fixed link address, 0 = 192.168.10.1; in force with `net_flags` bit 2), 0 = off, the link by DMR ID (appended for dispatch after `aprsis_ip`, `usb-network.md` 5.4) |
+ | SNMP agent | `snmp_read_hash snmp_write_hash` (FNV-1a hashes of the communities, 0 = "public" / none; appended for snmp after `net_link_ip`), `snmp_rf_manager[3]` (the RF manager's DMR ID, little endian, 0 = none; in the old `reserved2[3]`), `snmp_flags` (in the old `reserved4`), `snmp_rf_gap_s` (0 = 60; in the APRS block's old `reserved7`); all zero = the defaults (`snmp.md` 6) |
+-| M17 | Page 1, appended after `aes_mi_res`: six-byte Base40 source (zero: no callsign, RX only), six-byte transmit destination (zero: broadcast), four-bit CAN, an RX CAN check flag and an M17-only VOX enable. Hear all is appended at offset 428, after the previous record and its padding. One enables it, zero is the default, including on upgrade. Six Base40 contact addresses start at offset 432 (zero: empty). Kept independently of the codeplug and DMR ID. VFO mode value 4 is M17; a build without it uses its default VFO mode. |
++| M17 | Page 1, appended after `aes_mi_res`: six-byte Base40 source (zero: no callsign, RX only), six-byte transmit destination (zero: broadcast), four-bit CAN, an RX CAN check flag and an M17-only VOX enable. Hear all is appended at offset 428, after the previous record and its padding. One enables it, zero is the default, including on upgrade. TX voice format uses offset 429 (previous padding). One selects Codec2 1600 voice+data, all other values select Codec2 3200 voice. Six Base40 contact addresses start at offset 432 (zero: empty). Kept independently of the codeplug and DMR ID. VFO mode value 4 is M17; a build without it uses its default VFO mode. |
+ | dual watch | `ui_flags` bit 7 (0x80) is talk back (Settings > Talk > Dual watch talk back; off = the bit clear, as in a record from before). Page 1: `dual_b`, the last B: 0 none, 1..1024 a codeplug channel number, 1025 the first VFO, 1026 the second. The UI looks the channel number up again at power-on, in A's zone first, then in the first zone that holds it; if it is gone, the picker opens ([dual-watch.md](../ux/dual-watch.md) 5). `dual_state` bit 0 (`SETTINGS_DUAL_ON`) says the watch was on: the UI starts it again at power-on, with `dual_b` as the channel that wasn't selected and bit 1 (`SETTINGS_DUAL_B_SEL`) set when B was the selected one |
+ | second VFO | Page 1: `vfo_index` (the VFO in use at power off, 0 or 1) and `vfo2_rx_hz` (0 = never set), `vfo2_tx_hz`, `vfo2_talk` (the DMR talk target: ID in bits 0-23, bit 31 private call), tone values and types, `vfo2_mode`, `vfo2_bw`, `vfo2_power` (`SETTINGS_UNSET8` = default), `vfo2_cc`, `vfo2_ts`: the first VFO's fields, unpacked. Dual watch gives each channel its own VFO ([radio-features.md](radio-features.md) 2.1). A record without page 1 reads as the first VFO in use and no second VFO frequency |
+ | dual watch wait | Page 1: `rs_dual_delay`, `radio_settings_t.dual_delay_ms` as n - 1 steps of 100 ms (1 = no wait, 11 = 1 s); 0 (never set, or no page 1) = the default, 1 s. Settings > Talk > Dual watch delay |
+@@ -190,7 +190,9 @@ M17 normal receive accepts standard broadcast, the literal Base40 broadcast alia
+ `ECHO` and `INFO`, and modules of the `M17-XXX`, `XLX-XXX`, and `URFXXX` reflector families.
+ The transmit destination is separate. The **Hear all** setting accepts any nonzero destination, including other
+ stations' directed calls, but still honors **CAN RX check**. Holding monitor continues to bypass both address and CAN
+-checks. Neither control bypasses frame, CRC or voice-format checks.
++checks. Neither control bypasses frame, CRC or voice-format checks. The receiver selects Codec2 3200 or
++1600 from the validated M17 link, including late entry. Plain SMS packet messages are an eight-entry RAM inbox,
++not settings or codeplug records. The separate V/D data subchannel has no application in this build.
+ 
+ ### 3.0 Who writes, and storage jobs
+ 
+diff --git a/hal/hal_input.h b/hal/hal_input.h
+index 05c8c62c..e8a9d1d2 100644
+--- a/hal/hal_input.h
++++ b/hal/hal_input.h
+@@ -83,6 +83,10 @@ typedef struct {
+ 	uint32_t stall_gpio_pending, stall_gpio_enabled, stall_gpio_masked;
+ } hal_encoder_stats_t;
+ 
++typedef enum {
++	ACCESSORY_PTT_UNAVAILABLE, ACCESSORY_PTT_UP, ACCESSORY_PTT_DOWN, ACCESSORY_PTT_BLOCKED
++} hal_accessory_ptt_t;
++
+ typedef struct {
+ 	void (*init)(void);
+ 	// Bit mask of physical keys held now (bits defined by the board, matching its key map)
+@@ -101,6 +105,8 @@ typedef struct {
+ 	// The PTT line is stuck low and only a power cycle can release it (docs/spec/gotchas.md 16.5). The core flashes the
+ 	// LEDs to ask for one. NULL: the board can't tell
+ 	bool (*ptt_line_stuck)(void);
++	// Separate external contact, never ORed into the normal PTT key on a shared-port board.
++	hal_accessory_ptt_t (*accessory_ptt)(void);
+ } hal_input_t;
+ 
+ #endif
+diff --git a/tests/host/m17RxTest.c b/tests/host/m17RxTest.c
+index 3d04ecd8..1b8f19cf 100644
+--- a/tests/host/m17RxTest.c
++++ b/tests/host/m17RxTest.c
+@@ -12,7 +12,8 @@
+ #include "m17/m17_voice.h"
+ 
+ static unsigned voice_links, voice_payloads;
+-void m17_voice_link(void) { voice_links++; }
++static bool voice_is_1600;
++void m17_voice_link(bool voice_data) { voice_links++; voice_is_1600 = voice_data; }
+ void m17_voice_payload(uint16_t number, const uint8_t data[16], bool last) { voice_payloads++; }
+ #endif
+ 
+@@ -258,7 +259,7 @@ static bool voice_addresses(void)
+ 		{ "XLX-12 C",  5, 0, 0, 0, false },
+ 		{ "URF9AB  4", 5, 0, 0, 0, false },
+ 		{ "PARROT",    5, 0, 0, 0, false },
+-		{ "M17-M17 Z", 7, 0, 0, MONITOR, false }, // unsupported Codec2 1600 voice + data
++		{ "M17-M17 Z", 7, 0, 0, MONITOR, true }, // Codec2 1600 voice + data
+ 	};
+ 	for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+ 		m17_config_t tx = { .can = 7 };
+@@ -321,6 +322,8 @@ static bool pcm(const char *filename, unsigned slice, bool equalized, const char
+ 			printf("voice_links=%u voice_payloads=%u\n", voice_links, voice_payloads);
+ 			return good && voice_links == 1 && voice_payloads >= 4 && rx.stats.ends == 1;
+ 		}
++		if (!strcmp(expect, "1600"))
++			return good && voice_is_1600 && voice_links == 1 && voice_payloads >= 4 && rx.stats.ends == 1;
+ 		if (!strcmp(expect, "quiet"))
+ 			return good && !voice_links && !voice_payloads;
+ 		if (!strcmp(expect, "sms"))
+diff --git a/tests/host/m17VoiceLoopTest.c b/tests/host/m17VoiceLoopTest.c
+index b3997464..ac78b655 100644
+--- a/tests/host/m17VoiceLoopTest.c
++++ b/tests/host/m17VoiceLoopTest.c
+@@ -39,11 +39,62 @@ static const hal_audio_t sound = {.start = start, .stop = stop, .speaker_pcm = r
+ static const hal_baseband_t base = {.now_us = now};
+ const board_t board = {.audio = &sound, .baseband = &base};
+ 
++static void packet_loop(const char *directory)
++{
++	m17_config_t tx = { .can = 13, .tx_1600 = 1 };
++	m17_rx_t rx = { .config = { .can = 13, .rx_check = 1 } };
++	assert(m17_address_encode("AB1CDE", tx.source));
++	assert(m17_address_encode("AB2CDE", tx.dest));
++	memcpy(rx.config.source, tx.dest, sizeof tx.dest);
++	assert(!m17_sms_tx_start("", &tx) && !m17_sms_tx_start("bad\nline", &tx));
++	for (unsigned run = 0; run < M17_SMS_INBOX_SIZE + 2; run++) {
++		static const unsigned lengths[] = {1, 21, 22, 46, 47, 60};
++		unsigned n = lengths[run % (sizeof lengths / sizeof lengths[0])];
++		char message[M17_TX_TEXT_MAX + 1];
++		memset(message, 'A' + run, n);
++		message[n] = 0;
++		last = false;
++		used = 0;
++		uint32_t old = m17_sms_latest();
++		assert(m17_sms_tx_start(message, &tx) && !audio && m17_voice_tx_fill(&air, false) && last);
++		assert(used == (5 + (n + 4 + 24) / 25) * 48);
++		const unsigned lsf = 144;
++		for (size_t i = lsf; i < used; i += 48) {
++			air_chunk_t c = {.nsyms = 144, .sync_at = 0, .sync_id = i == lsf ? M17_SYNC_LSF : i + 48 == used ? M17_SYNC_END : M17_SYNC_PACKET, .hard = air_bytes + i};
++			m17_rx_chunk(&c, &rx);
++			c.nsyms = 48;
++			c.sync_at = -1;
++			c.hard += 36;
++			m17_rx_chunk(&c, &rx);
++		}
++		m17_sms_t sms;
++		uint32_t id = m17_sms_latest();
++		assert(id == old + 1 && m17_sms_get(id, &sms, false) && sms.unread);
++		assert(!strcmp(message, sms.text) && !memcmp(tx.source, sms.source, 6) && !sms.truncated);
++		char name[512];
++		int len = snprintf(name, sizeof name, "%s/packet-%u.bin", directory, run);
++		assert(len > 0 && (size_t)len < sizeof name);
++		FILE *capture = fopen(name, "wb");
++		assert(capture && fwrite(air_bytes, 1, used, capture) == used && !fclose(capture));
++	}
++	assert(m17_sms_count() == 8 && m17_sms_unread() == 8);
++	m17_sms_t sms;
++	uint32_t id = m17_sms_latest();
++	assert(!m17_sms_get(id - 8, &sms, false) && m17_sms_get(id - 7, &sms, true));
++	assert(m17_sms_unread() == 7 && m17_sms_get(id - 7, &sms, false) && !sms.unread);
++	assert(m17_sms_snapshot(&sms) && sms.unread);
++	puts("Packet TX/RX: ten texts, correct ring rollover and read state");
++}
++
+ int main(int argc, char **argv)
+ {
+-	assert(argc == 3 || argc == 4);
+-	const char *dest = argc == 4 ? argv[3] : "M17-M17 Z";
+-	m17_config_t cfg = { .can = 13 };
++	assert(argc >= 3 && argc <= 5);
++	if (!strcmp(argv[1], "--packets")) {
++		packet_loop(argv[2]);
++		return 0;
++	}
++	const char *dest = argc >= 4 ? argv[3] : "M17-M17 Z";
++	m17_config_t cfg = { .can = 13, .tx_1600 = argc == 5 && !strcmp(argv[4], "1600") };
+ 	char call[M17_CALL_MAX + 1];
+ 	uint8_t link[30];
+ 	assert(!m17_link_make(&cfg, false, link));
+@@ -55,7 +106,7 @@ int main(int argc, char **argv)
+ 	assert(!m17_address_encode("@ALL", cfg.source) && !m17_address_encode(" AB", cfg.source) &&
+ 	       !m17_address_encode("ABCDEFGHIJ", cfg.source) && !m17_address_encode(" ", cfg.source));
+ 	assert(m17_link_make(&cfg, false, link));
+-	assert(link[12] == 6 && link[13] == 0x85);
++	assert(link[12] == 6 && link[13] == (cfg.tx_1600 ? 0x87 : 0x85));
+ 	assert(m17_crc16(link, 28) == ((link[28] << 8) | link[29]));
+ 	m17_config_t rx_cfg = { .can = 13, .rx_check = 1 };
+ 	assert(!m17_link_matches(&rx_cfg, link));
+@@ -112,7 +163,7 @@ int main(int argc, char **argv)
+ 	m17_voice_rx_service(0);
+ 	m17_voice_stats_t st;
+ 	m17_voice_stats(&st);
+-	assert(!audio && !speaker && st.drops == 0 && st.encoded == blocks);
++	assert(!audio && !speaker && st.drops == 0 && st.encoded == (cfg.tx_1600 ? blocks / 2 : blocks));
+ 	assert(st.rx_packets * 2 == st.played && st.tx_frames == st.rx_packets && st.pcm_peak > 0);
+ 	printf("%s: %u mic blocks, %u M17 frames, %u speaker blocks, peak %u, zero drops\n", dest, blocks,
+ 	       st.rx_packets, st.played, st.pcm_peak);
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 54e04e1a..94e4dee4 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -172,7 +172,9 @@ static void p_led(uint8_t which, bool on) { hw.led[which] = on; }
+ 
+ static bool ptt_stuck;
+ static bool p_ptt_stuck(void) { return ptt_stuck; }
+-static const hal_input_t fake_input = { .ptt_line_stuck = p_ptt_stuck };
++static hal_accessory_ptt_t fake_jack;
++static hal_accessory_ptt_t jack_read(void) { return fake_jack; }
++static const hal_input_t fake_input = { .ptt_line_stuck = p_ptt_stuck, .accessory_ptt = jack_read };
+ 
+ // ---- fake PCM audio and vocoder (core/dmr/ambe runs on them) ----
+ static struct {
+@@ -11931,7 +11933,7 @@ static bool m17_voice_flip;
+ void m17_voice_audio_stop(void) {}
+ void m17_voice_rx_service(uint32_t ms) { (void)ms; }
+ bool m17_voice_rx_active(void) { return m17_voice_flip; }
+-void m17_voice_link(void) {}
++void m17_voice_link(bool voice_data) {}
+ void m17_voice_payload(uint16_t n, const uint8_t bytes[16], bool end) { (void)n; (void)bytes; (void)end; }
+ void m17_voice_stats(m17_voice_stats_t *out) { memset(out, 0, sizeof *out); }
+ bool m17_voice_tx_start(bool send_test_data, const m17_config_t *cfg)
+@@ -11948,6 +11950,117 @@ bool m17_voice_tx_fill(const hal_air_t *air, bool finish)
+ 	return air->tx_queue(&c);
+ }
+ 
++static unsigned m17_sms_starts;
++bool m17_sms_tx_start(const char *text, const m17_config_t *cfg)
++{
++	m17_sms_starts++;
++	m17_tx_settings = *cfg;
++	return !strcmp(text, "Test packet");
++}
++
++static void accessory_wait(unsigned ms)
++{
++	for (unsigned elapsed = 0; elapsed <= ms; elapsed += RADIO_TICK_MS)
++		rx_keys(0);
++}
++
++static void test_m17_comms(void)
++{
++	setup_codeplug();
++	start();
++	CHECK(ui_svc_mode_set(RADIO_MODE_M17, true));
++	req(RREQ_VFO_TX, 146525000);
++	rx_keys(0);
++
++	uint8_t dest[M17_ADDR_BYTES];
++	CHECK(m17_address_encode("AB2CDE", dest));
++	CHECK(!radio_sm_m17_sms_stage("", dest, &sm.view, now));
++	CHECK(!radio_sm_m17_sms_stage("Bad\nline", dest, &sm.view, now));
++	radio_req_t send = { .type = RREQ_M17_SEND };
++	send.arg2 = radio_sm_m17_sms_stage("Test packet", dest, &sm.view, now);
++	CHECK(send.arg2 && !hw.keyed);
++	radio_sm_request(&sm, &send, now);
++	CHECK(!hw.keyed && sm.view.m17.sms_result == M17_SMS_TX_REFUSED); // no callsign
++	settings_t *st = settings_begin();
++	CHECK(m17_address_encode("AB1CDE", st->m17.source));
++	settings_end(now);
++	send.arg2 = radio_sm_m17_sms_stage("Test packet", dest, &sm.view, now);
++	CHECK(send.arg2);
++	req(RREQ_VFO_TX, 146530000);
++	rx_keys(0);
++	radio_sm_request(&sm, &send, now);
++	CHECK(!hw.keyed && sm.view.m17.sms_result == M17_SMS_TX_REFUSED);
++	send.arg2 = radio_sm_m17_sms_stage("Test packet", dest, &sm.view, now);
++	CHECK(send.arg2);
++	poll_for(1010);
++	radio_sm_request(&sm, &send, now);
++	CHECK(!hw.keyed && sm.view.m17.sms_result == M17_SMS_TX_REFUSED);
++
++	for (unsigned i = 0; i < 4; i++) {
++		rx_keys(0);
++		send.arg2 = radio_sm_m17_sms_stage("Test packet", dest, &sm.view, now);
++		CHECK(send.arg2 && !hw.keyed);
++		radio_sm_request(&sm, &send, now);
++		CHECK(hw.keyed && hw.tx_hz == 146530000 && m17_sms_starts == i + 1);
++		CHECK(memcmp(m17_tx_settings.dest, dest, sizeof dest) == 0);
++		if (i == 0)
++			air_ev(&fair[0], AIR_EV_TX_DONE, NULL);
++		else if (i == 1) {
++			air_ev(&fair[0], AIR_EV_TX_UNDERRUN, NULL);
++			air_ev(&fair[0], AIR_EV_TX_DONE, NULL);
++		} else if (i == 2)
++			now += 650;
++		rx_keys(i == 3 ? 1 : 0);
++		CHECK(!hw.keyed && sm.view.m17.sms_result == (i == 0 ? M17_SMS_TX_SENT : M17_SMS_TX_FAILED));
++		rx_keys(0);
++	}
++
++	fake_jack = ACCESSORY_PTT_DOWN;
++	req(RREQ_M17_ACCESSORY, M17_EXT_ARM);
++	accessory_wait(60);
++	req(RREQ_M17_ACCESSORY, M17_EXT_START);
++	CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_IDLE);
++	fake_jack = ACCESSORY_PTT_UP;
++	req(RREQ_M17_ACCESSORY, M17_EXT_ARM);
++	CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_ARMED);
++	fake_jack = ACCESSORY_PTT_DOWN;
++	rx_keys(0);
++	req(RREQ_M17_ACCESSORY, M17_EXT_START);
++	CHECK(!hw.keyed);
++	accessory_wait(60);
++	CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_CONFIRM);
++	req(RREQ_M17_ACCESSORY, M17_EXT_START);
++	CHECK(hw.keyed && sm.view.m17.accessory == M17_EXT_TX && hw.tx_hz == 146530000);
++	fake_jack = ACCESSORY_PTT_UP;
++	rx_keys(0);
++	CHECK(sm.m17_voice_finishing);
++	air_ev(&fair[0], AIR_EV_TX_DONE, NULL);
++	rx_keys(0);
++	CHECK(!hw.keyed);
++	for (unsigned i = 0; i < 2; i++) {
++		fake_jack = ACCESSORY_PTT_UP;
++		req(RREQ_M17_ACCESSORY, M17_EXT_ARM);
++		fake_jack = ACCESSORY_PTT_DOWN;
++		accessory_wait(80);
++		req(RREQ_M17_ACCESSORY, M17_EXT_START);
++		CHECK(hw.keyed);
++		if (i == 0)
++			fake_jack = ACCESSORY_PTT_BLOCKED;
++		else
++			now += 60000;
++		rx_keys(0);
++		CHECK(!hw.keyed);
++	}
++	fake_jack = ACCESSORY_PTT_UP;
++	req(RREQ_M17_ACCESSORY, M17_EXT_ARM);
++	poll_for(15020);
++	fake_jack = ACCESSORY_PTT_DOWN;
++	accessory_wait(60);
++	req(RREQ_M17_ACCESSORY, M17_EXT_START);
++	CHECK(!hw.keyed);
++	fake_jack = ACCESSORY_PTT_UNAVAILABLE;
++}
++
+ static uint8_t m17_mic_level;
+ static uint8_t m17_mic(void) { return m17_mic_level; }
+ 
+@@ -12296,6 +12409,7 @@ int main(int argc, char **argv)
+ {
+ #if CONFIG_M17_VOICE
+ 	test_m17_menu_radio();
++	test_m17_comms();
+ 	printf("# radioCoreTestM17Menu: %d checks, %s\n", checks, failures ? "FAILED" : "PASSED");
+ 	return failures != 0;
+ #elif CONFIG_M17_RX_TEST
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index aa947baa..2150814b 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -814,7 +814,28 @@ bool ui_svc_write_channel(uint16_t number, const channel_t *ch, uint16_t from)
+ 
+ #if CONFIG_M17_VOICE
+ #include "m17/m17_rx.h"
+-bool m17_sms_snapshot(m17_sms_t *sms) { (void)sms; return false; }
++static m17_sms_t sim_sms[M17_SMS_INBOX_SIZE];
++static uint32_t sim_sms_id;
++uint32_t m17_sms_latest(void) { return sim_sms_id; }
++uint16_t m17_sms_count(void) { return sim_sms_id < M17_SMS_INBOX_SIZE ? sim_sms_id : M17_SMS_INBOX_SIZE; }
++uint16_t m17_sms_unread(void)
++{
++	uint16_t n = 0;
++	for (unsigned i = 0; i < M17_SMS_INBOX_SIZE; i++)
++		n += sim_sms[i].unread;
++	return n;
++}
++bool m17_sms_get(uint32_t id, m17_sms_t *sms, bool mark)
++{
++	if (id == 0 || id > sim_sms_id || sim_sms_id - id >= M17_SMS_INBOX_SIZE)
++		return false;
++	m17_sms_t *m = &sim_sms[(id - 1) % M17_SMS_INBOX_SIZE];
++	*sms = *m;
++	if (mark)
++		m->unread = false;
++	return true;
++}
++bool m17_sms_snapshot(m17_sms_t *sms) { return m17_sms_get(sim_sms_id, sms, false); }
+ 
+ bool ui_svc_write_channel_m17(uint16_t number, const channel_t *ch, const m17_memory_t *mem)
+ {
+@@ -1587,6 +1608,29 @@ void radio_req_vfo_tx(uint32_t hz)
+ 	vfo_tx_hz = view.ch.tx_hz = hz ? hz : vfo_rx_hz;
+ 	changed();
+ }
++#if CONFIG_M17_VOICE
++bool radio_req_m17_sms(const char *text, const uint8_t dest[6], const radio_view_t *from)
++{
++	(void)dest;
++	if (!text[0] || from->ch.mode != RADIO_MODE_M17 || from->scan)
++		return false;
++	view.m17.sms_result = M17_SMS_TX_SENT;
++	view.m17.sms_serial++;
++	changed();
++	return true;
++}
++bool radio_req_m17_accessory(uint8_t action)
++{
++	if (action == M17_EXT_DISARM)
++		view.m17.accessory = M17_EXT_IDLE;
++	else if (action == M17_EXT_ARM && view.m17.accessory == M17_EXT_IDLE)
++		view.m17.accessory = M17_EXT_ARMED;
++	else if (action == M17_EXT_START && view.m17.accessory == M17_EXT_CONFIRM)
++		view.m17.accessory = M17_EXT_TX;
++	changed();
++	return true;
++}
++#endif
+ // Copy to VFO as the radio core does (core/radio/radio_sm.c vfo_copy): what is in effect now is the VFO's own
+ uint8_t ui_svc_vfo_copy(const radio_view_t *v)
+ {
+@@ -2684,6 +2728,8 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ {
+ #if CONFIG_M17_VOICE
+ 	memset(&m17_sim_settings, 0, sizeof m17_sim_settings);
++	memset(sim_sms, 0, sizeof sim_sms);
++	sim_sms_id = 0;
+ #endif
+ 	emergency_on = false;
+ 	sim_foreign = sim_held = false;
+@@ -2720,6 +2766,9 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	gfx_invalidate();
+ 	ui_layout_init();
+ 	memset(&view, 0, sizeof view);
++#if CONFIG_M17_VOICE
++	view.m17.accessory = M17_EXT_IDLE;
++#endif
+ 	memset(&sim_rec, 0, sizeof sim_rec);
+ #if CONFIG_DMR_AES
+ 	sim_aes_keys = false;
+@@ -3481,6 +3530,22 @@ static bool run_token(char *t, char *err, size_t len)
+ 		advance(100);
+ 		return true;
+ 	}
++	#if CONFIG_M17_VOICE
++	if (strcmp(t, "m17rx") == 0 && arg != NULL) {
++		m17_sms_t *m = &sim_sms[sim_sms_id++ % M17_SMS_INBOX_SIZE];
++		*m = (m17_sms_t){ .unread = true };
++		m17_address_encode("AB2CDE", m->source);
++		snprintf(m->text, sizeof m->text, "%s", arg);
++		advance(100);
++		return true;
++	}
++	if (strcmp(t, "m17jack") == 0 && arg && view.m17.accessory == M17_EXT_ARMED) {
++		view.m17.accessory = M17_EXT_CONFIRM;
++		changed();
++		advance(100);
++		return true;
++	}
++#endif
+ 	if (strcmp(t, "dlmode") == 0 && arg != NULL) {	// the debug link sets the mode (DMR_FIELDS): fm, dmr, p25 or nxdn
+ 		ui_svc_mode(strcmp(arg, "p25") == 0 ? RADIO_MODE_P25 : strcmp(arg, "nxdn") == 0 ? RADIO_MODE_NXDN :
+ 			    strcmp(arg, "m17") == 0 ? RADIO_MODE_M17 :
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 5178d86e..8cececc2 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2407,6 +2407,22 @@ static const flow_t m17_flows[] = {
+ 	  "screen=m17-contacts shows=None", 10, false },
+ 	{ "M17 can save the current VFO as an M17 memory", "vfokey dlmode:m17", "ok 5 ok long:ok",
+ 	  "screen=channel shows=M17 writes=1 toast=Saved_as_channel_41", 4, true },
++	{ "M17 Codec2 1600 TX selection", "vfokey dlmode:m17", "quick 2 up up ok",
++	  "screen=m17-setup shows=1600_voice+data", 5, false },
++	{ "M17 opens incoming text from its banner", "vfokey dlmode:m17", "m17rx:HELLO ctx",
++	  "screen=m17-sms shows=AB2CDE shows=HELLO", 1, false },
++	{ "M17 Messages lists separate received texts", "vfokey dlmode:m17 m17rx:FIRST m17rx:SECOND back", "ok 2",
++	  "screen=messages shows=FIRST shows=SECOND", 2, false },
++	{ "M17 draft does not transmit until Send", "vfokey dlmode:m17", "ok 2 ok down ok 2 ok",
++	  "screen=m17-compose hides=M17_text_sent_over_RF", 7, false },
++	{ "M17 draft can be sent explicitly", "vfokey dlmode:m17", "ok 2 ok down ok 2 ok down ok wait:200",
++	  "screen=messages toast=M17_text_sent_over_RF", 9, false },
++	{ "M17 draft cannot follow a retune", "vfokey dlmode:m17", "ok 2 ok down ok 2 ok dlvfo:146525000 down ok",
++	  "screen=messages toast=Channel_changed._Start_a_new_text.", 9, false },
++	{ "M17 accessory requires confirmation after contact", "vfokey dlmode:m17", "quick 2 up ok m17jack:down",
++	  "screen=m17-accessory shows=OK_to_transmit", 4, false },
++	{ "M17 accessory confirm enters the release screen", "vfokey dlmode:m17", "quick 2 up ok m17jack:down ok",
++	  "screen=m17-accessory shows=Release_PTT_to_stop", 5, false },
+ 	{ "M17 hides features missing from Tools", "", "ok 6",
+ 	  "screen=tools hides=Hotspot hides=USB_network hides=APRS", 2, false },
+ };

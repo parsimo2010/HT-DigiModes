@@ -77,7 +77,7 @@ def codec2_1600():
     if not enc or not dec or (lib.codec2_samples_per_frame(enc), lib.codec2_bits_per_frame(enc)) != (320, 64):
         raise SystemExit("Codec2 1600 mode not available")
     try:
-        t = np.arange(320 * 14) / RATE
+        t = np.arange(320 * 20) / RATE
         signal = (3000 * np.sin(2 * np.pi * 160 * t) + 1200 * np.sin(2 * np.pi * 480 * t)).astype(np.int16)
         peak, on_air = 0, []
         check_data = b"ABCD1234"
@@ -102,6 +102,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("decoder", type=Path, help="RadioFoundry host tests/host/m17RxTestVoice")
     parser.add_argument("--codec2", action="store_true", help="also measure the system Codec2 1600 reference")
+    parser.add_argument("--codec2-radio", action="store_true", help="expect the communications candidate to accept 1600")
     args = parser.parse_args()
     decoder = args.decoder.resolve()
     with tempfile.TemporaryDirectory() as directory:
@@ -131,15 +132,21 @@ def main():
                     raise SystemExit("sleep model decoder failed")
                 misses += check.returncode != 0
             print(f"Ideal RF blanking {sleep_ms} ms off / {wake_ms} ms on: {misses}/20 packet phase placements lost")
-        if args.codec2:
+        if args.codec2 or args.codec2_radio:
             payloads = codec2_1600()
             link = lsf(7)
             frames = [3, -3] * 96 + m17.symbols(m17.link_setup_bits(link[:28]))
+            stream = []
             for i, data in enumerate(payloads):
                 at = i % 6 * 5
-                frames += m17.symbols(m17.stream_bits(link[at:at + 5], i % 6, i, data))
-            run(decoder, scratch, synth(frames + EOT), "quiet")
-            print("PASS: the candidate did not mistake Codec2 1600 voice+data for Codec2 3200 audio")
+                number = i | (0x8000 if i + 1 == len(payloads) else 0)
+                stream += m17.symbols(m17.stream_bits(link[at:at + 5], i % 6, number, data))
+            run(decoder, scratch, synth(frames + stream + EOT), "1600" if args.codec2_radio else "quiet")
+            if args.codec2_radio:
+                run(decoder, scratch, synth(stream[3 * 192:] + EOT, 4, -1, noise=True), "1600")
+                print("PASS: reference Codec2 1600 framing accepted from the header and on late entry")
+            else:
+                print("PASS: the candidate did not mistake Codec2 1600 voice+data for Codec2 3200 audio")
 
 
 if __name__ == "__main__":
