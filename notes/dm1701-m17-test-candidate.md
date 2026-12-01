@@ -2,8 +2,10 @@
 
 Build `7a8d9eb9`, 539,396 bytes. SHA-256
 `3994c2362967ea73cdd96afb7063802ca1319b98e298a4e8ff67384fe0eb3390`.
-This is a plain application for the **Baofeng DM-1701**. It has not been pushed, published, or installed.
-**NOT RUN ON HARDWARE.**
+This is a plain application for the **Baofeng DM-1701**. It was not pushed or published. After delivery, the
+operator confirmed dual watch and TX on the expected VFO, late voice entry, and saving and recalling a split
+memory. DroidStar SMS appeared in **Last M17 text**, but this build had neither a receive notification nor
+a Messages inbox. See the [new communications candidate](dm1701-m17-comms-candidate.md) for that fix.
 
 ## What changed
 

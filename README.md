@@ -14,25 +14,23 @@ An unchecked bench test is not a reason to hide a working control. The implement
 
 ### Local DM-1701 candidate
 
-The [unpublished test build](notes/dm1701-m17-test-candidate.md) adds scan and dual watch with an M17 VFO, late
-entry and validated metadata updates, caller display, named M17 memories, six saved M17 contacts, and incoming
-packet text. Host checks passed. The candidate has not been flashed or tested on a handset.
+The [unpublished communications candidate](notes/dm1701-m17-comms-candidate.md) adds incoming SMS notifications
+and a Messages inbox, outgoing packet SMS, Codec2 1600 voice+data with the data slot idle, and interlocked
+accessory PTT. The preceding [operating-controls candidate](notes/dm1701-m17-test-candidate.md) passed the
+operator's checks for dual watch and PTT on the selected VFO, late voice entry, and saved split memories.
 
 ### Work still open
 
-- [ ] **Packet transmit and Codec2 1600 voice+data.** This candidate receives plaintext SMS packets. It does
-  not send SMS and does not play Codec2 1600. The reference 1600 framing and codec worked on Linux, but the
-  pinned embedded codec only implements 3200. The diagnostic burst remains a separate stream test.
-- [ ] **Accessory PTT.** The programming plug and an accessory switch can assert the same GPIO. Leave
-  accessory PTT disabled until a cable or hardware signal can distinguish the two before a press can key.
 - [ ] **M17 low-power receive.** Simple periodic RF sleep lost packets in a host model even without hardware
-  wake-up delays. Keep the receiver awake until a carrier-triggered or otherwise measured alternative can
-  preserve short transmissions.
+  wake-up delays. Keep the receiver awake until a measured alternative can preserve short transmissions.
+- [ ] **Accessory-only PTT.** The programming plug and accessory switch assert the same GPIO. The candidate
+  needs an on-radio confirmation for each over. Unassisted accessory-only transmit still needs a way to tell
+  the two apart.
 
 ### Features ready for bench or usability checks
 
-- [ ] **New candidate features.** Verify late entry, WPSD metadata changes, caller display, scan and dual watch,
-  M17 codeplug memories, contacts and incoming SMS. Use the [short handset checklist](notes/dm1701-m17-test-candidate.md#handset-checklist).
+- [ ] **SMS, Codec2 1600 and accessory PTT.** Use the [short handset checklist](notes/dm1701-m17-comms-candidate.md#handset-checklist)
+  to check notifications, two-way SMS, both voice modes, and the accessory PTT interlock on the DM-1701.
 - [ ] **Power and timeout.** Step through every preset with Quick **1 Power** and **SK3**. Verify that the preset persists, measure output and modulation at each level, test a configured TX timeout, and confirm that **Off** leaves voice controlled by PTT release.
 - [ ] **M17 voice and addressing.** The operator confirmed that v0.1.3 fixed the receive problem and made an on-air contact. Systematically test **ECHO**, calls to your callsign, calls to another callsign, matching and mismatched CAN, **Hear all**, and **SK1** monitor on the handset. Confirm **No M17 callsign** leaves TX off until setup. [Bugfix and test record](notes/dm1701-m17-rx-policy.md)
 - [ ] **VOX and controls during receive.** Check attack, quiet tail and manual PTT takeover. Play an incoming call while changing power or volume and confirm the audio keeps playing. Check tone prompts and volume behavior on the physical radio.

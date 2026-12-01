@@ -8,12 +8,13 @@
 
 The matching private image is `rfoundry_dm1701_m17_voice_codec.bin` in the directory named in `current-voice-stage` under `$(cat "$KIT/radio/m17-trace-current")`. Its SHA-256 is `b33fc5cdc82a74ac9c8cae6b83a17490294bf0312fd9925359ed1e1c9001b477`. A fresh worktree reproduced it byte for byte. The same directory contains the loader preview, write log, calibration readback, voice counters and SDR recordings. The prior data RX and TX builds and the original stock recovery kit remain available privately. [Data receiver record](dm1701-m17-rx.md) · [Original transmitter record](dm1701-m17-first-rf.md).
 
-## Next session — try the local DM-1701 candidate
+## Next session — try the local DM-1701 communications candidate
 
-[Build and handset checklist](dm1701-m17-test-candidate.md). The candidate is unflashed and unpublished.
-Keep [v0.1.3](dm1701-m17-rx-policy.md) as the known-good rollback. Start with ordinary receive before testing
-late entry, scan, or a memory. For a fresh comparison call, let both images hear the opening header. If
-downlink audio drops, record the RF, the frame counters and whether the caller or CAN display changed.
+[New build and handset checklist](dm1701-m17-comms-candidate.md). The prior candidate `7a8d9eb9`
+passed the operator's dual-watch, late-entry and saved-split tests. Its **Last M17 text** showed
+DroidStar SMS correctly, but no banner or inbox entry existed. Exercise incoming and outgoing texts,
+Codec2 1600 voice+data, and interlocked accessory PTT on the new candidate. Keep
+[7a8d9eb9](dm1701-m17-test-candidate.md) or [v0.1.3](dm1701-m17-rx-policy.md) as an application-only rollback.
 
 Revision 67eb376f is a first-menu fallback with a fixed M17 power and the legacy voice-duration cap. The earlier 1d27b1a3 image remains the fallback with independently recorded two-way voice and data. The v0.1 modem/reflector smoke test is operator-reported and not an equivalent measurement.
 
