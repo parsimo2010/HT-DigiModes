@@ -6,12 +6,12 @@ umask 077
 
 if [[ $# != 1 || -z ${RADIOFOUNDRY:-} ]]; then
     echo "Set RADIOFOUNDRY, then run this script with a new private build directory." >&2
-    echo "Set M17_CANDIDATE=1 for the operating-controls candidate or 2 for the communications candidate." >&2
+    echo "Set M17_CANDIDATE=3 for v0.1.4 (0, 1 and 2 select earlier builds)." >&2
     exit 2
 fi
 case "${M17_CANDIDATE:-0}" in
-    0|1|2) ;;
-    *) echo "M17_CANDIDATE must be 0, 1 or 2." >&2; exit 2;;
+    0|1|2|3) ;;
+    *) echo "M17_CANDIDATE must be 0, 1, 2 or 3." >&2; exit 2;;
 esac
 lab=$(cd "$(dirname "$0")/.." && pwd)
 dest=$(realpath -m -- "$1")
@@ -39,19 +39,26 @@ if [[ ${M17_CANDIDATE:-0} != 0 ]]; then
     candidate_sha=$(sha256sum -- "$candidate")
     build_id=${candidate_sha:0:8}
 fi
-if [[ ${M17_CANDIDATE:-0} == 2 ]]; then
+if [[ ${M17_CANDIDATE:-0} -ge 2 ]]; then
     comms="$lab/firmware/radiofoundry/m17-comms-candidate.patch"
     git -C "$dest/src" apply "$comms"
     comms_sha=$(sha256sum < "$comms")
     ext_src_sha=$(sha256sum < "$lab/firmware/codec2-mod/codec2_1600.c")
     ext_hdr_sha=$(sha256sum < "$lab/firmware/codec2-mod/codec2_1600.h")
-    combined_sha=$(printf '%s\n' "${candidate_sha:0:64}" "${comms_sha:0:64}" "${ext_src_sha:0:64}" "${ext_hdr_sha:0:64}" | sha256sum)
+    digests=("${candidate_sha:0:64}" "${comms_sha:0:64}" "${ext_src_sha:0:64}" "${ext_hdr_sha:0:64}")
+    if [[ ${M17_CANDIDATE:-0} == 3 ]]; then
+        accessory="$lab/firmware/radiofoundry/m17-accessory-mode.patch"
+        git -C "$dest/src" apply "$accessory"
+        accessory_sha=$(sha256sum < "$accessory")
+        digests+=("${accessory_sha:0:64}")
+    fi
+    combined_sha=$(printf '%s\n' "${digests[@]}" | sha256sum)
     build_id=${combined_sha:0:8}
 fi
 git clone --quiet "${M17_CODEC_SOURCE:-https://github.com/M17-Project/Codec2-mod.git}" "$dest/mincodec"
 git -C "$dest/mincodec" -c advice.detachedHead=false checkout --quiet "$codec_revision"
 (
-    if [[ ${M17_CANDIDATE:-0} == 2 ]]; then
+    if [[ ${M17_CANDIDATE:-0} -ge 2 ]]; then
         cp -- "$lab/firmware/codec2-mod/codec2_1600.c" "$dest/mincodec/src/"
         cp -- "$lab/firmware/codec2-mod/codec2_1600.h" "$dest/mincodec/inc/"
     fi

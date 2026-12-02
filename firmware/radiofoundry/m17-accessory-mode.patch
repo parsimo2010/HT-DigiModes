@@ -1,0 +1,961 @@
+diff --git a/boards/uv380_family/input_uvf.c b/boards/uv380_family/input_uvf.c
+index 56233f9c..b10fc695 100644
+--- a/boards/uv380_family/input_uvf.c
++++ b/boards/uv380_family/input_uvf.c
+@@ -108,7 +108,7 @@ void EXTI15_10_IRQHandler(void)
+ static hal_accessory_ptt_t accessory_ptt(void)
+ {
+ #if CONFIG_USB
+-	if (usb_device_configured())
++	if (usb_device_host_seen())
+ 		return ACCESSORY_PTT_BLOCKED;
+ #endif
+ 	return PIN_READ(PIN_PTT_EXT) ? ACCESSORY_PTT_UP : ACCESSORY_PTT_DOWN;
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 37d3d344..c670bfdf 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -434,8 +434,8 @@ typedef struct {
+ 
+ #if CONFIG_M17_VOICE
+ enum { M17_SMS_TX_IDLE, M17_SMS_TX_SENT, M17_SMS_TX_REFUSED, M17_SMS_TX_FAILED };
+-enum { M17_EXT_NONE, M17_EXT_IDLE, M17_EXT_ARMED, M17_EXT_CONFIRM, M17_EXT_TX, M17_EXT_BLOCKED };
+-enum { M17_EXT_DISARM, M17_EXT_ARM, M17_EXT_START };
++enum { M17_EXT_NONE, M17_EXT_OFF, M17_EXT_ON, M17_EXT_HELD, M17_EXT_BLOCKED };
++enum { M17_EXT_DISABLE, M17_EXT_ENABLE };
+ #endif
+ 
+ typedef struct {
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index ebceb5cb..9740c870 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -903,7 +903,6 @@ static void tune(radio_sm_t *sm, uint32_t now_ms)
+ #endif
+ #if CONFIG_M17_VOICE
+ 	sm->view.m17.valid = false;
+-	sm->m17_ext_armed = sm->m17_ext_low = false;
+ 	if (sm->view.ch.kind == CODEPLUG_KIND_M17) {
+ 		m17_memory_t mem = {0};
+ 		m17_memory_load(sm->view.channel_number, &sm->view.ch, &mem);
+@@ -7925,7 +7924,7 @@ static void m17_rx_tick(radio_sm_t *sm, uint32_t now_ms)
+ #endif
+ 
+ #if CONFIG_M17_VOICE
+-enum { SMS_QUEUE_MS = 1000, SMS_TX_CAP_MS = 650, EXT_ARM_MS = 15000, EXT_STABLE_MS = 40, EXT_CAP_MS = 60000 };
++enum { SMS_QUEUE_MS = 1000, SMS_TX_CAP_MS = 650, EXT_STABLE_MS = 40, EXT_CAP_MS = 60000 };
+ enum { VOICE_LOCAL, VOICE_VOX, VOICE_EXTERNAL };
+ 
+ typedef struct {
+@@ -8005,27 +8004,12 @@ static hal_accessory_ptt_t accessory_read(void)
+ 	return board.input && board.input->accessory_ptt ? board.input->accessory_ptt() : ACCESSORY_PTT_UNAVAILABLE;
+ }
+ 
+-static void accessory_poll(radio_sm_t *sm, uint32_t now_ms)
++static void accessory_publish(radio_sm_t *sm, hal_accessory_ptt_t ptt)
+ {
+-	hal_accessory_ptt_t ptt = accessory_read();
+-	bool can_arm = m17_vfo(sm) && !sm->view.scan && !sm->m17_voice_open;
+-	if (!can_arm || ptt == ACCESSORY_PTT_BLOCKED || ptt == ACCESSORY_PTT_UNAVAILABLE ||
+-	    now_ms - sm->m17_ext_armed_ms >= EXT_ARM_MS)
+-		sm->m17_ext_armed = false;
+-	if (sm->m17_ext_armed && ptt == ACCESSORY_PTT_DOWN) {
+-		if (!sm->m17_ext_low) {
+-			sm->m17_ext_low = true;
+-			sm->m17_ext_low_ms = now_ms;
+-		}
+-	} else {
+-		sm->m17_ext_low = false;
+-	}
+ 	uint8_t state = ptt == ACCESSORY_PTT_UNAVAILABLE ? M17_EXT_NONE :
+-			sm->m17_ext_tx ? M17_EXT_TX :
+ 			ptt == ACCESSORY_PTT_BLOCKED ? M17_EXT_BLOCKED :
+-			!sm->m17_ext_armed ? M17_EXT_IDLE :
+-			sm->m17_ext_low && now_ms - sm->m17_ext_low_ms >= EXT_STABLE_MS ?
+-			M17_EXT_CONFIRM : M17_EXT_ARMED;
++			sm->m17_ext_enabled ? M17_EXT_ON :
++			ptt == ACCESSORY_PTT_DOWN ? M17_EXT_HELD : M17_EXT_OFF;
+ 	if (sm->view.m17.accessory != state) {
+ 		sm->view.m17.accessory = state;
+ 		changed(sm);
+@@ -8075,8 +8059,8 @@ static void voice_start(radio_sm_t *sm, uint8_t origin, uint32_t now_ms)
+ 	if (sm->m17_voice_open || sm->ptt || ptt_line_stuck() || !m17_vfo(sm) || !board.air ||
+ 	    !(board.air->fit(&m17_profile) & AIR_FIT_TX) ||
+ 	    (local ? !sm->m17_voice_armed || !(keys & M17_PTT) : keys != 0) ||
+-	    (ext && accessory_read() != ACCESSORY_PTT_DOWN) ||
+-	    (origin == VOICE_VOX && sm->m17_ext_armed))
++	    (ext && (!sm->m17_ext_enabled || accessory_read() != ACCESSORY_PTT_DOWN)) ||
++	    (origin == VOICE_VOX && sm->m17_ext_enabled && sm->m17_ext_low))
+ 		return;
+ 	sm->m17_voice_armed = false;
+ 	if (sm->m17_rx_open)
+@@ -8122,30 +8106,48 @@ static void voice_start(radio_sm_t *sm, uint8_t origin, uint32_t now_ms)
+ 
+ static void accessory_request(radio_sm_t *sm, int action, uint32_t now_ms)
+ {
+-	switch (action) {
+-	case M17_EXT_ARM:
+-		// A grounded line when the screen opens is never considered a press.
+-		sm->m17_ext_armed = m17_vfo(sm) && !sm->view.scan && !sm->m17_voice_open &&
+-				    accessory_read() == ACCESSORY_PTT_UP;
+-		sm->m17_ext_low = false;
+-		sm->m17_ext_armed_ms = now_ms;
+-		break;
+-	case M17_EXT_START:
+-		accessory_poll(sm, now_ms);
+-		if (sm->view.m17.accessory == M17_EXT_CONFIRM) {
+-			sm->m17_ext_armed = false; // one explicit confirmation per over
+-			voice_start(sm, VOICE_EXTERNAL, now_ms);
+-		}
+-		break;
+-	case M17_EXT_DISARM:
+-		sm->m17_ext_armed = false;
++	hal_accessory_ptt_t ptt = accessory_read();
++	if (action == M17_EXT_ENABLE && !sm->m17_ext_enabled) {
++		// The user has fitted the accessory before this action. Never start with the input held.
++		sm->m17_ext_enabled = ptt == ACCESSORY_PTT_UP && !sm->power_off_req && !sm->hotspot;
++		sm->m17_ext_low = sm->m17_ext_used = false;
++	} else if (action == M17_EXT_DISABLE) {
++		sm->m17_ext_enabled = sm->m17_ext_low = sm->m17_ext_used = false;
+ 		if (sm->m17_ext_tx)
+ 			voice_tx_close(sm, now_ms);
+-		break;
+-	default:
+-		break;
+ 	}
+-	accessory_poll(sm, now_ms);
++	accessory_publish(sm, ptt);
++}
++
++static void accessory_tick(radio_sm_t *sm, uint32_t now_ms)
++{
++	hal_accessory_ptt_t ptt = accessory_read();
++	if (ptt == ACCESSORY_PTT_UNAVAILABLE || ptt == ACCESSORY_PTT_BLOCKED ||
++	    sm->power_off_req || sm->hotspot)
++		sm->m17_ext_enabled = false;
++	if (!sm->m17_ext_enabled || ptt != ACCESSORY_PTT_DOWN) {
++		sm->m17_ext_low = sm->m17_ext_used = false;
++	} else if (!sm->m17_ext_low) {
++		sm->m17_ext_low = true;
++		sm->m17_ext_low_ms = now_ms;
++	} else if (!sm->m17_ext_used && now_ms - sm->m17_ext_low_ms >= EXT_STABLE_MS &&
++		   !(sm->m17_ext_tx && sm->m17_voice_finishing)) {
++		// Consume one edge even if TX is denied or times out. Only release permits another attempt.
++		sm->m17_ext_used = true;
++		if (!sm->m17_voice_open && !sm->ptt && sm->view.state != RS_TX && !m17_keys()) {
++			bool selected = true;
++#if CONFIG_SCAN && CONFIG_DUAL_WATCH
++			if (dual_running(sm)) {
++				selected = dual_is_m17(sm, sm->dual_sel);
++				if (selected && !dual_here(sm, sm->dual_sel))
++					dual_talk(sm, now_ms);
++			}
++#endif
++			if (selected)
++				voice_start(sm, VOICE_EXTERNAL, now_ms);
++		}
++	}
++	accessory_publish(sm, ptt);
+ }
+ 
+ static void sms_request(radio_sm_t *sm, uint32_t ticket, uint32_t now_ms)
+@@ -8201,7 +8203,7 @@ static void voice_tx_tick(radio_sm_t *sm, uint32_t now_ms)
+ 		return;
+ 	}
+ 	hal_accessory_ptt_t ext = sm->m17_ext_tx ? accessory_read() : ACCESSORY_PTT_UP;
+-	if (sm->m17_ext_tx && (ext == ACCESSORY_PTT_BLOCKED || ext == ACCESSORY_PTT_UNAVAILABLE)) {
++	if (sm->m17_ext_tx && (!sm->m17_ext_enabled || ext == ACCESSORY_PTT_BLOCKED || ext == ACCESSORY_PTT_UNAVAILABLE)) {
+ 		voice_tx_close(sm, now_ms);
+ 		return;
+ 	}
+@@ -10804,7 +10806,7 @@ static void t3_kv_retry(radio_sm_t *sm)
+ void radio_sm_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+ #if CONFIG_M17_VOICE
+-	accessory_poll(sm, now_ms);
++	accessory_tick(sm, now_ms);
+ 	if (sm->m17_voice_open) {
+ 		voice_tx_tick(sm, now_ms);
+ 		return;
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index a1bb282d..ea15d61a 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -360,9 +360,9 @@ typedef struct {
+ #if CONFIG_M17_RX_TEST
+ #if CONFIG_M17_VOICE
+ 	bool m17_voice_open, m17_data_tx, m17_voice_armed, m17_voice_finishing;
+-	bool m17_sms_tx, m17_ext_tx, m17_ext_armed, m17_ext_low;
++	bool m17_sms_tx, m17_ext_tx, m17_ext_enabled, m17_ext_low, m17_ext_used;
+ 	uint8_t m17_voice_event;
+-	uint32_t m17_ext_armed_ms, m17_ext_low_ms;
++	uint32_t m17_ext_low_ms;
+ #if CONFIG_VOX
+ 	bool m17_vox_wait_quiet;
+ #endif
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 700f715c..2993c7d0 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -2277,34 +2277,34 @@ msgctxt "M17_TEXT_QUEUED"
+ msgid "Sending M17 text"
+ msgstr "Enviando texto M17"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_CABLE_ROW"
++msgid "Turn off to swap cables"
++msgstr "Apaga al cambiar cables"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_EXT_UNAVAILABLE"
+ msgid "No accessory PTT input"
+ msgstr "No hay entrada PTT externa"
+ 
+ #: core/ui/ui_menus.c
+-msgctxt "M17_EXT_ARM_ROW"
+-msgid "Release PTT, then arm"
+-msgstr "Suelta PTT. Luego activa."
++msgctxt "M17_EXT_ENABLE_ROW"
++msgid "Enable with accessory"
++msgstr "Activar con accesorio"
+ 
+ #: core/ui/ui_menus.c
+-msgctxt "M17_EXT_HOLD_ROW"
+-msgid "Hold accessory PTT"
+-msgstr "Mantén PTT externo"
++msgctxt "M17_EXT_DISABLE_ROW"
++msgid "Turn accessory PTT off"
++msgstr "Desactivar PTT externo"
+ 
+ #: core/ui/ui_menus.c
+-msgctxt "M17_EXT_TX_ROW"
+-msgid "OK to transmit"
+-msgstr "OK para transmitir"
+-
+-#: core/ui/ui_menus.c
+-msgctxt "M17_EXT_RELEASE_ROW"
+-msgid "Release PTT to stop"
+-msgstr "Suelta PTT para parar"
++msgctxt "M17_EXT_HELD_ROW"
++msgid "Release accessory PTT"
++msgstr "Suelta PTT externo"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "M17_EXT_USB_ROW"
+-msgid "Disconnect programming USB"
++msgid "Unplug USB cable"
+ msgstr "Desconecta el cable USB"
+ 
+ #: core/ui/ui_menus.c
+@@ -2312,11 +2312,6 @@ msgctxt "M17_LABEL_ACCESSORY"
+ msgid "Accessory PTT"
+ msgstr "PTT externo"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
+-msgid "OK choose  Back cancel"
+-msgstr "OK elegir  Atrás cancelar"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "M17_LABEL_LAST_TEXT"
+ msgid "Last M17 text"
+@@ -2362,6 +2357,11 @@ msgctxt "M17_VALUE_1600"
+ msgid "1600 voice+data"
+ msgstr "1600 voz+datos"
+ 
++#: core/ui/ui_menus.c
++msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
++msgid "OK choose  Back cancel"
++msgstr "OK elegir  Atrás cancelar"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_ROW_NEW_FROM_CURRENT"
+ msgid "New from current"
+@@ -5562,6 +5562,11 @@ msgctxt "HOME_HINT_SCANNING"
+ msgid "# skip  Back stop scan"
+ msgstr "# saltar  Atrás parar"
+ 
++#: core/ui/ui_screens.c
++msgctxt "M17_EXT_HOME_HINT"
++msgid "Ext PTT on  * Quick"
++msgstr "PTT ext. activo  * Rápido"
++
+ #: core/ui/ui_screens.c
+ msgctxt "M17_HINT_HOME"
+ msgid "# destination  * Quick"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 3fa6fe6c..0f89faeb 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -2277,34 +2277,34 @@ msgctxt "M17_TEXT_QUEUED"
+ msgid "Sending M17 text"
+ msgstr "Envoi du texte M17"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_CABLE_ROW"
++msgid "Turn off to swap cables"
++msgstr "Couper avant de câbler"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_EXT_UNAVAILABLE"
+ msgid "No accessory PTT input"
+ msgstr "Pas de PTT externe"
+ 
+ #: core/ui/ui_menus.c
+-msgctxt "M17_EXT_ARM_ROW"
+-msgid "Release PTT, then arm"
+-msgstr "Relâcher PTT puis armer"
++msgctxt "M17_EXT_ENABLE_ROW"
++msgid "Enable with accessory"
++msgstr "Activer avec accessoire"
+ 
+ #: core/ui/ui_menus.c
+-msgctxt "M17_EXT_HOLD_ROW"
+-msgid "Hold accessory PTT"
+-msgstr "Maintenir le PTT externe"
++msgctxt "M17_EXT_DISABLE_ROW"
++msgid "Turn accessory PTT off"
++msgstr "Couper le PTT externe"
+ 
+ #: core/ui/ui_menus.c
+-msgctxt "M17_EXT_TX_ROW"
+-msgid "OK to transmit"
+-msgstr "OK pour émettre"
+-
+-#: core/ui/ui_menus.c
+-msgctxt "M17_EXT_RELEASE_ROW"
+-msgid "Release PTT to stop"
+-msgstr "Relâcher PTT pour arrêter"
++msgctxt "M17_EXT_HELD_ROW"
++msgid "Release accessory PTT"
++msgstr "Relâcher le PTT externe"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "M17_EXT_USB_ROW"
+-msgid "Disconnect programming USB"
++msgid "Unplug USB cable"
+ msgstr "Débrancher le câble USB"
+ 
+ #: core/ui/ui_menus.c
+@@ -2312,11 +2312,6 @@ msgctxt "M17_LABEL_ACCESSORY"
+ msgid "Accessory PTT"
+ msgstr "PTT externe"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
+-msgid "OK choose  Back cancel"
+-msgstr "OK choix  Ret annule"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "M17_LABEL_LAST_TEXT"
+ msgid "Last M17 text"
+@@ -2362,6 +2357,11 @@ msgctxt "M17_VALUE_1600"
+ msgid "1600 voice+data"
+ msgstr "1600 voix+données"
+ 
++#: core/ui/ui_menus.c
++msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
++msgid "OK choose  Back cancel"
++msgstr "OK choix  Ret annule"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_ROW_NEW_FROM_CURRENT"
+ msgid "New from current"
+@@ -5562,6 +5562,11 @@ msgctxt "HOME_HINT_SCANNING"
+ msgid "# skip  Back stop scan"
+ msgstr "# ignorer Ret stop"
+ 
++#: core/ui/ui_screens.c
++msgctxt "M17_EXT_HOME_HINT"
++msgid "Ext PTT on  * Quick"
++msgstr "PTT ext. actif  * Rapide"
++
+ #: core/ui/ui_screens.c
+ msgctxt "M17_HINT_HOME"
+ msgid "# destination  * Quick"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index b23e72e8..fc9ee834 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -2277,34 +2277,34 @@ msgctxt "M17_TEXT_QUEUED"
+ msgid "Sending M17 text"
+ msgstr "Invio testo M17"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_CABLE_ROW"
++msgid "Turn off to swap cables"
++msgstr "Disattiva prima del cambio"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_EXT_UNAVAILABLE"
+ msgid "No accessory PTT input"
+ msgstr "Nessun ingresso PTT esterno"
+ 
+ #: core/ui/ui_menus.c
+-msgctxt "M17_EXT_ARM_ROW"
+-msgid "Release PTT, then arm"
+-msgstr "Rilascia PTT, poi abilita"
++msgctxt "M17_EXT_ENABLE_ROW"
++msgid "Enable with accessory"
++msgstr "Abilita con accessorio"
+ 
+ #: core/ui/ui_menus.c
+-msgctxt "M17_EXT_HOLD_ROW"
+-msgid "Hold accessory PTT"
+-msgstr "Tieni premuto il PTT esterno"
++msgctxt "M17_EXT_DISABLE_ROW"
++msgid "Turn accessory PTT off"
++msgstr "Disattiva PTT esterno"
+ 
+ #: core/ui/ui_menus.c
+-msgctxt "M17_EXT_TX_ROW"
+-msgid "OK to transmit"
+-msgstr "OK per trasmettere"
+-
+-#: core/ui/ui_menus.c
+-msgctxt "M17_EXT_RELEASE_ROW"
+-msgid "Release PTT to stop"
+-msgstr "Rilascia PTT per terminare"
++msgctxt "M17_EXT_HELD_ROW"
++msgid "Release accessory PTT"
++msgstr "Rilascia il PTT esterno"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "M17_EXT_USB_ROW"
+-msgid "Disconnect programming USB"
++msgid "Unplug USB cable"
+ msgstr "Scollega il cavo USB"
+ 
+ #: core/ui/ui_menus.c
+@@ -2312,11 +2312,6 @@ msgctxt "M17_LABEL_ACCESSORY"
+ msgid "Accessory PTT"
+ msgstr "PTT esterno"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
+-msgid "OK choose  Back cancel"
+-msgstr "OK scegli  Indietro annulla"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "M17_LABEL_LAST_TEXT"
+ msgid "Last M17 text"
+@@ -2362,6 +2357,11 @@ msgctxt "M17_VALUE_1600"
+ msgid "1600 voice+data"
+ msgstr "1600 voce+dati"
+ 
++#: core/ui/ui_menus.c
++msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
++msgid "OK choose  Back cancel"
++msgstr "OK scegli  Indietro annulla"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_ROW_NEW_FROM_CURRENT"
+ msgid "New from current"
+@@ -5562,6 +5562,11 @@ msgctxt "HOME_HINT_SCANNING"
+ msgid "# skip  Back stop scan"
+ msgstr "# salta  Indietro ferma scan."
+ 
++#: core/ui/ui_screens.c
++msgctxt "M17_EXT_HOME_HINT"
++msgid "Ext PTT on  * Quick"
++msgstr "PTT est. attivo  * Rapido"
++
+ #: core/ui/ui_screens.c
+ msgctxt "M17_HINT_HOME"
+ msgid "# destination  * Quick"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 1f3bc7be..7f7b8b11 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -2279,34 +2279,34 @@ msgctxt "M17_TEXT_QUEUED"
+ msgid "Sending M17 text"
+ msgstr "正在发送M17消息"
+ 
++#: core/ui/ui_menus.c
++msgctxt "M17_EXT_CABLE_ROW"
++msgid "Turn off to swap cables"
++msgstr "换线前关闭"
++
+ #: core/ui/ui_menus.c
+ msgctxt "M17_EXT_UNAVAILABLE"
+ msgid "No accessory PTT input"
+ msgstr "无外接PTT"
+ 
+ #: core/ui/ui_menus.c
+-msgctxt "M17_EXT_ARM_ROW"
+-msgid "Release PTT, then arm"
+-msgstr "松开PTT后启用"
++msgctxt "M17_EXT_ENABLE_ROW"
++msgid "Enable with accessory"
++msgstr "启用外接PTT"
+ 
+ #: core/ui/ui_menus.c
+-msgctxt "M17_EXT_HOLD_ROW"
+-msgid "Hold accessory PTT"
+-msgstr "保持外接PTT"
++msgctxt "M17_EXT_DISABLE_ROW"
++msgid "Turn accessory PTT off"
++msgstr "关闭外接PTT"
+ 
+ #: core/ui/ui_menus.c
+-msgctxt "M17_EXT_TX_ROW"
+-msgid "OK to transmit"
+-msgstr "按OK发射"
+-
+-#: core/ui/ui_menus.c
+-msgctxt "M17_EXT_RELEASE_ROW"
+-msgid "Release PTT to stop"
+-msgstr "松开PTT停止"
++msgctxt "M17_EXT_HELD_ROW"
++msgid "Release accessory PTT"
++msgstr "松开外接PTT"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "M17_EXT_USB_ROW"
+-msgid "Disconnect programming USB"
++msgid "Unplug USB cable"
+ msgstr "断开USB连接"
+ 
+ #: core/ui/ui_menus.c
+@@ -2314,11 +2314,6 @@ msgctxt "M17_LABEL_ACCESSORY"
+ msgid "Accessory PTT"
+ msgstr "外接PTT"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
+-msgid "OK choose  Back cancel"
+-msgstr "OK 选  返回取消"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "M17_LABEL_LAST_TEXT"
+ msgid "Last M17 text"
+@@ -2364,6 +2359,11 @@ msgctxt "M17_VALUE_1600"
+ msgid "1600 voice+data"
+ msgstr "1600语音+数据"
+ 
++#: core/ui/ui_menus.c
++msgctxt "HINT_OK_CHOOSE_BACK_CANCELS"
++msgid "OK choose  Back cancel"
++msgstr "OK 选  返回取消"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_ROW_NEW_FROM_CURRENT"
+ msgid "New from current"
+@@ -5564,6 +5564,11 @@ msgctxt "HOME_HINT_SCANNING"
+ msgid "# skip  Back stop scan"
+ msgstr "# 跳过  返回 停止扫描"
+ 
++#: core/ui/ui_screens.c
++msgctxt "M17_EXT_HOME_HINT"
++msgid "Ext PTT on  * Quick"
++msgstr "外接PTT开  * 快捷"
++
+ #: core/ui/ui_screens.c
+ msgctxt "M17_HINT_HOME"
+ msgid "# destination  * Quick"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 238af478..fa200733 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -151,7 +151,7 @@ static void update_focus_target(void)
+ 		ui_svc_focus_target(0, false);
+ }
+ 
+-#if CONFIG_BACKLIGHT_TEST || CONFIG_SATELLITE_TLE || CONFIG_M17_VOICE
++#if CONFIG_BACKLIGHT_TEST || CONFIG_SATELLITE_TLE
+ // Screens from the top down to stack level `from` leave the stack: each runs its leave hook (the backlight tests give
+ // the light back)
+ static void left(uint8_t from)
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index cd4dcf53..eaef5061 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -2609,42 +2609,39 @@ static const ui_scr_def_t m17_to_screen = {
+ 	.name = "m17-to", .key = text_key_fn, .enter = text_enter, .draw = text_draw,
+ };
+ 
+-static uint16_t m17_accessory_count(void) { return 1; }
++static uint16_t m17_accessory_count(void) { return 2; }
+ 
+ static void m17_accessory_item(uint16_t i, ui_item_t *it)
+ {
+ 	const char *text;
+-	switch (ui_view()->m17.accessory) {
+-	case M17_EXT_NONE: text = TR(M17_EXT_UNAVAILABLE, "No accessory PTT input"); break;
+-	case M17_EXT_IDLE: text = TR(M17_EXT_ARM_ROW, "Release PTT, then arm"); break;
+-	case M17_EXT_ARMED: text = TR(M17_EXT_HOLD_ROW, "Hold accessory PTT"); break;
+-	case M17_EXT_CONFIRM: text = TR(M17_EXT_TX_ROW, "OK to transmit"); break;
+-	case M17_EXT_TX: text = TR(M17_EXT_RELEASE_ROW, "Release PTT to stop"); break;
+-	default: text = TR(M17_EXT_USB_ROW, "Disconnect programming USB"); break;
++	if (i != 0) {
++		it->flags |= UI_ITEM_INFO;
++		text = TR(M17_EXT_CABLE_ROW, "Turn off to swap cables");
++	} else {
++		switch (ui_view()->m17.accessory) {
++		case M17_EXT_NONE: text = TR(M17_EXT_UNAVAILABLE, "No accessory PTT input"); break;
++		case M17_EXT_OFF: text = TR(M17_EXT_ENABLE_ROW, "Enable with accessory"); break;
++		case M17_EXT_ON: text = TR(M17_EXT_DISABLE_ROW, "Turn accessory PTT off"); break;
++		case M17_EXT_HELD: text = TR(M17_EXT_HELD_ROW, "Release accessory PTT"); break;
++		default: text = TR(M17_EXT_USB_ROW, "Unplug USB cable"); break;
++		}
+ 	}
+ 	str_copy(it->label, sizeof it->label, text);
+-	(void)i;
+ }
+ 
+ static void m17_accessory_select(uint16_t i, bool hold)
+ {
+-	(void)i;
+ 	(void)hold;
++	if (i != 0)
++		return;
+ 	uint8_t state = ui_view()->m17.accessory;
+-	if (state == M17_EXT_CONFIRM)
+-		(void)radio_req_m17_accessory(M17_EXT_START);
+-	else if (state == M17_EXT_IDLE)
+-		(void)radio_req_m17_accessory(M17_EXT_ARM);
++	if (state == M17_EXT_OFF || state == M17_EXT_ON)
++		(void)radio_req_m17_accessory(state == M17_EXT_ON ? M17_EXT_DISABLE : M17_EXT_ENABLE);
+ }
+ 
+-static void m17_accessory_enter(void) { (void)radio_req_m17_accessory(M17_EXT_ARM); }
+-static void m17_accessory_leave(void) { (void)radio_req_m17_accessory(M17_EXT_DISARM); }
+-
+ static const ui_scr_def_t m17_accessory_screen = {
+ 	.name = "m17-accessory", .flags = SF_LIST, .prefix = TRN(M17_LABEL_ACCESSORY, "Accessory PTT"),
+-	.hint = TRN(HINT_OK_CHOOSE_BACK_CANCELS, "OK choose  Back cancel"),
+ 	.count = m17_accessory_count, .item = m17_accessory_item, .select = m17_accessory_select,
+-	.enter = m17_accessory_enter, .leave = m17_accessory_leave,
+ };
+ 
+ enum { M17_SMS_COLS = 15 };
+@@ -2786,6 +2783,8 @@ static void m17_setup_item(uint16_t i, ui_item_t *it)
+ 			it->flags |= UI_ITEM_EDIT;
+ 	} else if (i == M17_TX_VOICE) {
+ 		sb_str(&b, cfg.tx_1600 == 1 ? TR(M17_VALUE_1600, "1600 voice+data") : "3200");
++	} else if (i == M17_ACCESSORY) {
++		sb_str(&b, v->m17.accessory == M17_EXT_ON ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
+ 	} else if (i < M17_LAST_TEXT) {
+ 		bool on = i == M17_CHECK ? cfg.rx_check != 0 : m17_hear_all(&cfg);
+ 		sb_str(&b, on ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
+@@ -2811,10 +2810,7 @@ static void m17_setup_select(uint16_t i, bool hold)
+ 	} else if (i == M17_CONTACTS) {
+ 		ui_push(SCR_M17_CONTACTS, 0);
+ 	} else if (i == M17_ACCESSORY) {
+-		if (ui_view()->ch.mode != RADIO_MODE_M17 || ui_view()->scan)
+-			ui_toast(TR(M17_TEXT_USE_CHANNEL, "Select an M17 channel without scan"));
+-		else
+-			ui_push(SCR_M17_ACCESSORY, 0);
++		ui_push(SCR_M17_ACCESSORY, 0);
+ 	} else {
+ 		settings_t *st = settings_begin();
+ 		if (i == M17_TX_VOICE)
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index d27c7819..3affab39 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -120,7 +120,7 @@ typedef struct {
+ 	bool (*key)(const input_event_t *ev);		// screen keys before the list's own (true: used)
+ 	void (*draw)(void);				// own drawing instead of the list
+ 	void (*enter)(void);				// on push
+-#if CONFIG_BACKLIGHT_TEST || CONFIG_SATELLITE_TLE || CONFIG_M17_VOICE
++#if CONFIG_BACKLIGHT_TEST || CONFIG_SATELLITE_TLE
+ 	void (*leave)(void);				// on leaving the stack (BACK, Home, replaced)
+ #endif
+ 	const ui_filter_def_t *filter;			// SF_FILTER: the rows before filtering (NULL: not a filtered list)
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 3a195b9e..9d8d3b48 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -2402,8 +2402,13 @@ static const char *home_hint(const radio_view_t *v, const ui_state_t *s)
+ 		return TR(HOME_HINT_SCANNING, "# skip  Back stop scan");
+ 	if (board_hwopt_pending() != NULL)
+ 		return hwopt_action();
+-	if (v->ch.mode == RADIO_MODE_M17)
++	if (v->ch.mode == RADIO_MODE_M17) {
++#if CONFIG_M17_VOICE
++		if (v->m17.accessory == M17_EXT_ON)
++			return TR(M17_EXT_HOME_HINT, "Ext PTT on  * Quick");
++#endif
+ 		return TR(M17_HINT_HOME, "# destination  * Quick");
++	}
+ #if CONFIG_DMR
+ 	if (v->ch.mode == RADIO_MODE_DMR) {
+ 		if (v->dmr.reply_active)
+diff --git a/docs/spec/hardware-dm1701.md b/docs/spec/hardware-dm1701.md
+index 5c65ec64..35132559 100644
+--- a/docs/spec/hardware-dm1701.md
++++ b/docs/spec/hardware-dm1701.md
+@@ -1274,6 +1274,12 @@ Side keys are read in the same way (row 2 high, read D5/D6/D7) and can be held t
+ PE11 (internal PTT) and PE12 (external PTT on the accessory jack): inputs with pull-ups, active low; either one means
+ PTT.
+ 
++In the experimental M17 voice build, handset PTT and accessory PTT are handled separately. The accessory mode
++is a volatile operator selection and accepts a fresh, debounced PE12 press only after the mode is enabled.
++USB host traffic disarms it and stops an accessory transmission. PE12 is also vulnerable to grounding during
++insertion of the programming plug. VBUS is not sensed, and the USB stack cannot detect a passive or unplugged
++cable. Turn accessory mode off before inserting, removing, or exchanging cables.
++
+ ### 10.3 Rotary channel encoder
+ 
+ Quadrature, A on PE14, B on PB11 (both pull-up), with detents. The driver interrupts on both edges of B only
+diff --git a/docs/user/23-radios.md b/docs/user/23-radios.md
+index ec3e9f42..ddbdfe12 100644
+--- a/docs/user/23-radios.md
++++ b/docs/user/23-radios.md
+@@ -180,6 +180,19 @@ Follow [Installing](02-installing.md) with these values:
+ 
+ The side keys are, top to bottom, SK1, **PTT**, SK2 and SK3.
+ 
++### DM-1701 M17 accessory PTT
++
++In the experimental M17 release, plug in the accessory first. With its button released, open
++**Quick → 2 Setup → Accessory PTT → Enable with accessory** and press **OK**. Go back to Home.
++On M17, the accessory now works as hold-to-talk and release-to-listen, including repeated calls.
++It uses the existing voice audio path and, in dual watch, the selected M17 pane. The normal TX timeout
++applies, with a maximum of 60 seconds per accessory press. Handset PTT is unchanged.
++
++The mode stays on when you leave the menu. Return to the same screen and select **Turn accessory PTT off**
++before swapping cables. It starts off at boot and is disarmed when USB host traffic is detected. A passive or
++unpowered programming cable is not detectable before it can pull PTT low. See
++[DM-1701 hardware](../spec/hardware-dm1701.md#102-ptt).
++
+ ### DM-1701 power levels
+ 
+ Five levels: 100 mW, 500 mW, 1 W, 2.5 W, 5 W. The values are nominal and use the radio's factory calibration. They
+diff --git a/drivers/usb/usb_device.c b/drivers/usb/usb_device.c
+index 110ddc96..d0e2e578 100644
+--- a/drivers/usb/usb_device.c
++++ b/drivers/usb/usb_device.c
+@@ -88,6 +88,13 @@ bool usb_device_configured(void)
+ 	return started && tud_mounted();
+ }
+ 
++#if CONFIG_M17_VOICE
++bool usb_device_host_seen(void)
++{
++	return started && tud_connected();
++}
++#endif
++
+ // ---- Descriptors (TinyUSB asks for them from its task) ----
+ 
+ static tusb_desc_device_t device_desc = {
+diff --git a/drivers/usb/usb_device.h b/drivers/usb/usb_device.h
+index 46812c1d..60184d14 100644
+--- a/drivers/usb/usb_device.h
++++ b/drivers/usb/usb_device.h
+@@ -35,6 +35,10 @@ bool usb_device_take_serial_request(void);
+ 
+ // Configured by the host (the reduced-power clock must not be used meanwhile, docs/spec/hardware-dm1701.md 1.3)
+ bool usb_device_configured(void);
++#if CONFIG_M17_VOICE
++// Host activity, including an unconfigured host. Not an electrical cable detect.
++bool usb_device_host_seen(void);
++#endif
+ 
+ // The CDC-ACM port. start() brings the stack up (its task included)
+ extern const hal_stream_t usb_cdc_stream;
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 94e4dee4..7fb0bd1e 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -12015,49 +12015,77 @@ static void test_m17_comms(void)
+ 		rx_keys(0);
+ 	}
+ 
++
+ 	fake_jack = ACCESSORY_PTT_DOWN;
+-	req(RREQ_M17_ACCESSORY, M17_EXT_ARM);
++	req(RREQ_M17_ACCESSORY, M17_EXT_ENABLE);
+ 	accessory_wait(60);
+-	req(RREQ_M17_ACCESSORY, M17_EXT_START);
+-	CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_IDLE);
++	CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_HELD);
+ 	fake_jack = ACCESSORY_PTT_UP;
+-	req(RREQ_M17_ACCESSORY, M17_EXT_ARM);
+-	CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_ARMED);
++	rx_keys(0);
++	CHECK(sm.view.m17.accessory == M17_EXT_OFF);
++	req(RREQ_M17_ACCESSORY, M17_EXT_ENABLE);
++	CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_ON);
++	accessory_wait(16000);
++	CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_ON); // no session timeout
++
+ 	fake_jack = ACCESSORY_PTT_DOWN;
+ 	rx_keys(0);
+-	req(RREQ_M17_ACCESSORY, M17_EXT_START);
+ 	CHECK(!hw.keyed);
+-	accessory_wait(60);
+-	CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_CONFIRM);
+-	req(RREQ_M17_ACCESSORY, M17_EXT_START);
+-	CHECK(hw.keyed && sm.view.m17.accessory == M17_EXT_TX && hw.tx_hz == 146530000);
+ 	fake_jack = ACCESSORY_PTT_UP;
+-	rx_keys(0);
+-	CHECK(sm.m17_voice_finishing);
+-	air_ev(&fair[0], AIR_EV_TX_DONE, NULL);
+-	rx_keys(0);
++	accessory_wait(60); // contact bounce shouldn't become a press
+ 	CHECK(!hw.keyed);
+ 	for (unsigned i = 0; i < 2; i++) {
+-		fake_jack = ACCESSORY_PTT_UP;
+-		req(RREQ_M17_ACCESSORY, M17_EXT_ARM);
+ 		fake_jack = ACCESSORY_PTT_DOWN;
+-		accessory_wait(80);
+-		req(RREQ_M17_ACCESSORY, M17_EXT_START);
+-		CHECK(hw.keyed);
+-		if (i == 0)
+-			fake_jack = ACCESSORY_PTT_BLOCKED;
+-		else
+-			now += 60000;
++		accessory_wait(60);
++		CHECK(hw.keyed && sm.view.m17.accessory == M17_EXT_ON && hw.tx_hz == 146530000);
++		fake_jack = ACCESSORY_PTT_UP;
++		rx_keys(0);
++		CHECK(sm.m17_voice_finishing);
++		air_ev(&fair[0], AIR_EV_TX_DONE, NULL);
+ 		rx_keys(0);
+-		CHECK(!hw.keyed);
++		CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_ON);
+ 	}
++	radio_settings_t rs = sm.set;
++	rs.tot_s = 0;
++	radio_sm_set_settings(&sm, &rs, now);
++	fake_jack = ACCESSORY_PTT_DOWN;
++	accessory_wait(60);
++	CHECK(hw.keyed);
++	now += 60000;
++	accessory_wait(80);
++	CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_ON); // no rekey on an unchanged low line
+ 	fake_jack = ACCESSORY_PTT_UP;
+-	req(RREQ_M17_ACCESSORY, M17_EXT_ARM);
+-	poll_for(15020);
++	rx_keys(0);
+ 	fake_jack = ACCESSORY_PTT_DOWN;
+ 	accessory_wait(60);
+-	req(RREQ_M17_ACCESSORY, M17_EXT_START);
+-	CHECK(!hw.keyed);
++	CHECK(hw.keyed);
++	req(RREQ_M17_ACCESSORY, M17_EXT_DISABLE);
++	accessory_wait(80);
++	CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_HELD);
++	fake_jack = ACCESSORY_PTT_UP;
++	req(RREQ_M17_ACCESSORY, M17_EXT_ENABLE);
++	fake_jack = ACCESSORY_PTT_DOWN;
++	accessory_wait(60);
++	CHECK(hw.keyed);
++	fake_jack = ACCESSORY_PTT_BLOCKED;
++	rx_keys(0);
++	CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_BLOCKED && !sm.m17_ext_enabled);
++	req(RREQ_M17_ACCESSORY, M17_EXT_ENABLE);
++	CHECK(!sm.m17_ext_enabled);
++	fake_jack = ACCESSORY_PTT_UP;
++	accessory_wait(60);
++	fake_jack = ACCESSORY_PTT_DOWN;
++	accessory_wait(60);
++	CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_HELD); // unplug never rearms it
++	fake_jack = ACCESSORY_PTT_UP;
++	req(RREQ_M17_ACCESSORY, M17_EXT_ENABLE);
++	CHECK(sm.view.m17.accessory == M17_EXT_ON);
++	req(RREQ_POWER_OFF, 0);
++	rx_keys(0);
++	CHECK(!hw.keyed && !sm.m17_ext_enabled);
++	boot();
++	rx_keys(0);
++	CHECK(sm.view.m17.accessory == M17_EXT_OFF);
+ 	fake_jack = ACCESSORY_PTT_UNAVAILABLE;
+ }
+ 
+@@ -12297,6 +12325,23 @@ static void test_m17_menu_radio(void)
+ 	rx_keys(0);
+ 	CHECK(!hw.keyed && !fair[0].open && sm.view.scan == SCAN_DUAL);
+ 
++	// The accessory session follows the selected M17 pane, not the frequency the receiver is visiting.
++	fake_jack = ACCESSORY_PTT_UP;
++	req(RREQ_M17_ACCESSORY, M17_EXT_ENABLE);
++	sm.scan.phase = SCAN_PH_LISTEN;
++	poll_for(sm.scan.cfg.dwell_ms + 100);
++	CHECK(sm.view.scan == SCAN_DUAL && !sm.view.vfo);
++	fake_jack = ACCESSORY_PTT_DOWN;
++	accessory_wait(60);
++	CHECK(hw.keyed && hw.tx_hz == 146525000 && sm.view.scan == SCAN_DUAL);
++	fake_jack = ACCESSORY_PTT_UP;
++	rx_keys(0);
++	air_ev(&fair[0], AIR_EV_TX_DONE, NULL);
++	rx_keys(0);
++	CHECK(!hw.keyed && sm.view.m17.accessory == M17_EXT_ON);
++	req(RREQ_M17_ACCESSORY, M17_EXT_DISABLE);
++	fake_jack = ACCESSORY_PTT_UNAVAILABLE;
++
+ 	req(RREQ_SCAN, RSCAN_STOP);
+ 	req(RREQ_VFO, 0);
+ 	channel_t ch = chans[1];
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 2150814b..a95a9808 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -1621,12 +1621,10 @@ bool radio_req_m17_sms(const char *text, const uint8_t dest[6], const radio_view
+ }
+ bool radio_req_m17_accessory(uint8_t action)
+ {
+-	if (action == M17_EXT_DISARM)
+-		view.m17.accessory = M17_EXT_IDLE;
+-	else if (action == M17_EXT_ARM && view.m17.accessory == M17_EXT_IDLE)
+-		view.m17.accessory = M17_EXT_ARMED;
+-	else if (action == M17_EXT_START && view.m17.accessory == M17_EXT_CONFIRM)
+-		view.m17.accessory = M17_EXT_TX;
++	if (action == M17_EXT_DISABLE)
++		view.m17.accessory = M17_EXT_OFF;
++	else if (action == M17_EXT_ENABLE && view.m17.accessory == M17_EXT_OFF)
++		view.m17.accessory = M17_EXT_ON;
+ 	changed();
+ 	return true;
+ }
+@@ -2767,7 +2765,7 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	ui_layout_init();
+ 	memset(&view, 0, sizeof view);
+ #if CONFIG_M17_VOICE
+-	view.m17.accessory = M17_EXT_IDLE;
++	view.m17.accessory = M17_EXT_OFF;
+ #endif
+ 	memset(&sim_rec, 0, sizeof sim_rec);
+ #if CONFIG_DMR_AES
+@@ -3539,8 +3537,11 @@ static bool run_token(char *t, char *err, size_t len)
+ 		advance(100);
+ 		return true;
+ 	}
+-	if (strcmp(t, "m17jack") == 0 && arg && view.m17.accessory == M17_EXT_ARMED) {
+-		view.m17.accessory = M17_EXT_CONFIRM;
++	if (strcmp(t, "m17jack") == 0 && arg) {
++		if (!strcmp(arg, "usb"))
++			view.m17.accessory = M17_EXT_BLOCKED;
++		else if (view.m17.accessory != M17_EXT_ON)
++			view.m17.accessory = !strcmp(arg, "down") ? M17_EXT_HELD : M17_EXT_OFF;
+ 		changed();
+ 		advance(100);
+ 		return true;
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 8cececc2..22a3b8f7 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2419,10 +2419,16 @@ static const flow_t m17_flows[] = {
+ 	  "screen=messages toast=M17_text_sent_over_RF", 9, false },
+ 	{ "M17 draft cannot follow a retune", "vfokey dlmode:m17", "ok 2 ok down ok 2 ok dlvfo:146525000 down ok",
+ 	  "screen=messages toast=Channel_changed._Start_a_new_text.", 9, false },
+-	{ "M17 accessory requires confirmation after contact", "vfokey dlmode:m17", "quick 2 up ok m17jack:down",
+-	  "screen=m17-accessory shows=OK_to_transmit", 4, false },
+-	{ "M17 accessory confirm enters the release screen", "vfokey dlmode:m17", "quick 2 up ok m17jack:down ok",
+-	  "screen=m17-accessory shows=Release_PTT_to_stop", 5, false },
++	{ "M17 accessory menu starts off", "vfokey dlmode:m17", "quick 2 up ok",
++	  "screen=m17-accessory shows=Enable_with_accessory", 4, false },
++	{ "M17 accessory mode stays on after leaving menu", "vfokey dlmode:m17", "quick 2 up ok ok long:back",
++	  "screen=home shows=Ext_PTT_on", 6, false },
++	{ "M17 accessory mode disables explicitly", "vfokey dlmode:m17", "quick 2 up ok ok ok",
++	  "screen=m17-accessory shows=Enable_with_accessory", 6, false },
++	{ "M17 accessory mode rejects held switch", "vfokey dlmode:m17 m17jack:down", "quick 2 up ok ok",
++	  "screen=m17-accessory shows=Release_accessory_PTT", 5, false },
++	{ "M17 accessory mode shows USB conflict", "vfokey dlmode:m17 m17jack:usb", "quick 2 up ok ok",
++	  "screen=m17-accessory shows=Unplug_USB_cable", 5, false },
+ 	{ "M17 hides features missing from Tools", "", "ok 6",
+ 	  "screen=tools hides=Hotspot hides=USB_network hides=APRS", 2, false },
+ };
