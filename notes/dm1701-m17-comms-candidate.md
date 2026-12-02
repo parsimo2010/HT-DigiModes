@@ -2,8 +2,9 @@
 
 Build `ef8ed428`, 545,576 bytes. SHA-256
 `904ae38dd9a5f0601858b16ed03420616ec0106390d65dc0875b61956ec57f53`.
-Baofeng DM-1701 application only. Local test build. No tag, release, push, or device write.
-**NOT RUN ON HARDWARE.**
+Baofeng DM-1701 application only. This was a private test image. The operator confirmed SMS receive and
+send, Codec2 1600 voice, and the interlocked accessory PTT on the handset. The extra handset confirmation
+was functional but inconvenient. [v0.1.4](dm1701-m17-v0.1.4.md) replaces it with a one-time accessory mode.
 
 The previous candidate decoded the operator's DroidStar packets, as **Last M17 text** showed. It had no
 proper inbox or alert, which was a handset limitation. WPSD's lingering TX display did not correspond

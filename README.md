@@ -2,7 +2,12 @@
 
 A research lab to develop standalone M17 on a Baofeng DM-1701 and host-assisted RADE BBFM on a verified compatible handheld, using a LibreSDR reference station. The second radio is confirmed as a DM-1801 Pro, but its board revision and cable still need verification.
 
-**DM-1701 M17 v0.1.3 fixes WPSD and reflector receive without holding SK1.** Normal receive accepts both broadcast encodings, common reflector destinations, and hotspot replies. The saved **Hear all** option opens other destinations without disabling CAN checking. The operator confirmed the fix on a handheld and reported an on-air contact with another station. This is experimental firmware with one operator-confirmed setup. [v0.1.3 download and installation](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.3) · [Operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki) · [Build and test record](notes/dm1701-m17-rx-policy.md)
+**DM-1701 M17 v0.1.4 adds two-way text messages, Codec2 1600 voice+data, and hold-to-talk accessory PTT.**
+It also includes dual watch, late voice entry, saved split memories, and the v0.1.3 WPSD and reflector receive fix.
+The operator checked those features and the earlier interlocked accessory path on a DM-1701. The new
+one-time accessory enable is host-tested and still needs a handset check.
+[Experimental v0.1.4 download](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.4) ·
+[Operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki) · [Build and test record](notes/dm1701-m17-v0.1.4.md)
 
 For a first install, start with regular RadioFoundry on the DM-1701, then install this release's **.bin** using the browser flasher. The tested RadioFoundry-to-M17 path started with the radio on normally and did not need a manual DFU key sequence. [RadioFoundry online flasher](https://radiofoundry.org/flash/)
 
@@ -12,25 +17,20 @@ For a first install, start with regular RadioFoundry on the DM-1701, then instal
 
 An unchecked bench test is not a reason to hide a working control. The implementation list below is separate from features the firmware already exposes for testing.
 
-### Local DM-1701 candidate
-
-The [unpublished communications candidate](notes/dm1701-m17-comms-candidate.md) adds incoming SMS notifications
-and a Messages inbox, outgoing packet SMS, Codec2 1600 voice+data with the data slot idle, and interlocked
-accessory PTT. The preceding [operating-controls candidate](notes/dm1701-m17-test-candidate.md) passed the
-operator's checks for dual watch and PTT on the selected VFO, late voice entry, and saved split memories.
-
 ### Work still open
 
 - [ ] **M17 low-power receive.** Simple periodic RF sleep lost packets in a host model even without hardware
   wake-up delays. Keep the receiver awake until a measured alternative can preserve short transmissions.
-- [ ] **Accessory-only PTT.** The programming plug and accessory switch assert the same GPIO. The candidate
-  needs an on-radio confirmation for each over. Unassisted accessory-only transmit still needs a way to tell
-  the two apart.
+- [ ] **Automatic accessory detection.** Accessory PTT works by explicit mode selection. The hardware does not
+  tell an accessory press from a programming plug grounding the same input. Turn the mode off before swapping cables.
 
 ### Features ready for bench or usability checks
 
-- [ ] **SMS, Codec2 1600 and accessory PTT.** Use the [short handset checklist](notes/dm1701-m17-comms-candidate.md#handset-checklist)
-  to check notifications, two-way SMS, both voice modes, and the accessory PTT interlock on the DM-1701.
+- [ ] **Accessory PTT session mode.** Enable once, leave the menu, and make two calls with the accessory
+  alone. Verify release, explicit Off, and Off after reboot.
+  [Short handset checklist](notes/dm1701-m17-v0.1.4.md#handset-checklist)
+- [ ] **Accessory audio.** The PTT contact passed on the preceding build. The external microphone and
+  speaker audio path have not been qualified. [Previous handset checks](notes/dm1701-m17-comms-candidate.md)
 - [ ] **Power and timeout.** Step through every preset with Quick **1 Power** and **SK3**. Verify that the preset persists, measure output and modulation at each level, test a configured TX timeout, and confirm that **Off** leaves voice controlled by PTT release.
 - [ ] **M17 voice and addressing.** The operator confirmed that v0.1.3 fixed the receive problem and made an on-air contact. Systematically test **ECHO**, calls to your callsign, calls to another callsign, matching and mismatched CAN, **Hear all**, and **SK1** monitor on the handset. Confirm **No M17 callsign** leaves TX off until setup. [Bugfix and test record](notes/dm1701-m17-rx-policy.md)
 - [ ] **VOX and controls during receive.** Check attack, quiet tail and manual PTT takeover. Play an incoming call while changing power or volume and confirm the audio keeps playing. Check tone prompts and volume behavior on the physical radio.

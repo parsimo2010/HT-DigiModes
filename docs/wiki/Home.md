@@ -2,13 +2,16 @@
 
 M17 is a digital voice mode. You choose a frequency as you would for analog FM, but an M17 call also carries your callsign, a destination, and a Channel Access Number (CAN). This guide is for the **HT DigiModes DM-1701 menu build**, not stock Baofeng firmware or the earlier M17 bench image.
 
-## Install experimental v0.1.3
+## Install experimental v0.1.4
 
-Download `rfoundry_dm1701_m17_3f24247a.bin` from the [v0.1.3 release](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.3). Use the [RadioFoundry online flasher](https://radiofoundry.org/flash/) with the Baofeng DM-1701 USB programming cable. If you're still on factory firmware, install regular RadioFoundry first and keep the full backup privately.
+Download `rfoundry_dm1701_m17_8bf22e65.bin` from the [v0.1.4 release](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.4). Use the [RadioFoundry online flasher](https://radiofoundry.org/flash/) with the Baofeng DM-1701 USB programming cable. If you're still on factory firmware, install regular RadioFoundry first and keep the full backup privately.
 
-For the experimental build, choose **Install**, select **Baofeng DM-1701**, and on the **Build** step expand **Use my own firmware build** to select the **.bin**. Connect the radio powered on normally and choose **RadioFoundry** under **Current Firmware**. The browser handled update mode automatically in the tested install and produced a full backup. Follow its instructions if it asks for manual entry.
+For the experimental build, choose **Install**, select **Baofeng DM-1701**, and on the **Build** step expand **Use my own firmware build** to select the **.bin**. Connect the radio powered on normally and choose **RadioFoundry** under **Current Firmware**. The browser handled update mode automatically in the tested install and produced a full backup. Keep the existing codec. Follow its instructions if it asks for manual entry.
 
-Confirm build `3f24247a` in **Settings → My radio → About**. The operator confirmed the receive fix and reported an on-air contact on this build. Broader testing is still in progress. [Release notes](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.3)
+Confirm build `8bf22e65` in **Settings → My radio → About**. The operator verified messages and 1600
+voice on the preceding candidate. The new accessory session mode has passed offline checks and still
+needs a handset check. The [v0.1.3 release](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.3)
+is the operator-confirmed rollback for voice receive.
 
 ## Make your first simplex call
 
@@ -43,16 +46,42 @@ Confirm build `3f24247a` in **Settings → My radio → About**. The operator co
 ## Switching modes and checking the radio
 
 - **Quick 4 is always Mode.** Press **\*** → **4 Mode** to cycle **FM → DMR → NXDN → M17 → FM**. From a saved channel, the radio opens its VFO in the next mode without copying or editing the memory. If the VFO already has a frequency and split, it keeps them. Check both frequencies before transmitting. **DMR ID and name** remains under **Settings → My radio**. DMR and NXDN voice require the existing or locally installed voice codec.
-- **M17 uses one VFO.** Selecting M17 stops dual watch and band scan. Quick **7 Dual watch** and **Tools → Scan** are unavailable in M17. Holding **SK2**, the key just below PTT, won't restart it. An M17 VFO cannot be watched as the other pane from a non-M17 mode either. To use dual watch again, select an eligible non-M17 mode and turn it back on.
-- **Some controls are fixed or unavailable.** M17 uses the fixed narrow radio profile required for its waveform. The FM bandwidth and tone controls do not change it. The firmware saves M17 settings and VFO mode separately from the codeplug. It does not store M17 as a codeplug channel. It sends plain Codec2 3200 voice. The monitor-plus-PTT data burst is a bench diagnostic, not a messaging feature.
+- **Scan and dual watch.** An M17 VFO or memory can share a watch with another mode. The radio checks one frequency at a time. Handset PTT transmits on the selected pane. Accessory PTT only transmits when the selected pane is M17.
+- **Save an M17 memory.** Use **Channels → New from current** on an M17 VFO. Set a name, RX and TX frequencies, power, CAN and destination, then save and add it to a zone if needed. A memory's CAN and destination are edited in **Channels**. **Quick → 2 Setup → Contacts** holds six M17 destinations separately from DMR contacts.
+- **M17 TX voice.** **Quick → 2 Setup → TX voice** switches between 3200 and 1600 voice+data. RX selects the format automatically, including late entry once the radio decodes the whole link header from the stream. The 1600 data slot is idle. The monitor-plus-PTT diagnostic is separate from SMS. FM width and tone controls do not change the M17 waveform.
+
+## Send and receive text messages
+
+Incoming plaintext M17 SMS shows a sender banner. Press **#** while the banner is up, or open **OK → 2 Messages**
+to read it later. The last eight messages are kept in RAM until power-off.
+
+To send, select an idle M17 channel with scan and dual watch off. Open **Messages → New M17 text**, choose a
+destination, and enter up to 60 printable ASCII characters. Press **OK** to keep the draft, then choose
+**Send M17 text**. The send row shows the transmit frequency. **Sent over RF** means the radio finished the
+burst, not that the peer acknowledged it. The receiving app or hotspot path must support M17 packet SMS.
+
+## Use an accessory PTT button
+
+1. With the programming cable removed, plug in the accessory. Leave its button released.
+2. Open **Quick → 2 Setup → Accessory PTT → Enable with accessory**, press **OK**, and return Home.
+3. Hold the accessory button to talk on an M17 channel and release it to listen. Repeat without returning
+   to the menu. The radio uses the normal voice audio path. Each press honors the configured timeout
+   up to 60 seconds.
+4. Before swapping cables, return to **Accessory PTT → Turn accessory PTT off**. The mode is off after
+   a reboot and disarms when USB host activity is detected.
+
+A passive programming plug can ground the same pin before the radio sees USB activity. Do not swap plugs
+with accessory mode on. If the menu still reports USB after unplugging, power-cycle before enabling.
+The handset's button still works as before. External microphone audio hasn't been qualified.
+
 
 ## If you hear nothing
 
 Check that both radios are on the intended transmit and receive frequencies, both say **M17**, and the speaker volume is up. Start with **All** and **CAN RX check Off** on both ends. If that works, try a directed call to the receiving radio's exact callsign. Turn **CAN RX check On** last, and check that the transmitting and receiving CAN settings match. If the radio reports **No M17 callsign** when you press PTT, set **Callsign** in M17 settings.
 
-If DroidStar or an **ECHO** reply plays only with **SK1** held on an older build, install v0.1.3. Leave **Hear all Off** and **CAN RX check Off** for the first test. If your hotspot supports **ECHO**, try a short call to it and release SK1 before the reply starts. Then clear the transmit destination back to **All** and try a new DroidStar **3200 Voice** transmission. For an unusual destination, try **Hear all On** before another new call. The firmware needs to hear the start of a call. Unplug the programming cable when checking the speaker. [Build and test record](https://github.com/parsimo2010/HT-DigiModes/blob/main/notes/dm1701-m17-rx-policy.md)
+If DroidStar or an **ECHO** reply plays only with **SK1** held on an older build, install v0.1.3 or newer. Leave **Hear all Off** and **CAN RX check Off** for the first test. If your hotspot supports **ECHO**, try a short call to it and release SK1 before the reply starts. Then clear the transmit destination back to **All** and try a new DroidStar **3200 Voice** transmission. For an unusual destination, try **Hear all On** before another new call. For this comparison, let the firmware hear the start of the call. Unplug the programming cable when checking the speaker. [Build and test record](https://github.com/parsimo2010/HT-DigiModes/blob/main/notes/dm1701-m17-rx-policy.md)
 
-After flashing, save your M17 setup, turn the knob off and back on, and recheck the settings and mode before trying RF. The programming accessory's PTT input is disabled in this image. Use the radio's own PTT button. The [main README TODO list](https://github.com/parsimo2010/HT-DigiModes#todo--m17-firmware-and-bench-verification) separates features still to implement from bench checks.
+After flashing, save your M17 setup, turn the knob off and back on, and recheck the settings and mode before trying RF. Accessory PTT starts off after power-up. The [main README TODO list](https://github.com/parsimo2010/HT-DigiModes#todo--m17-firmware-and-bench-verification) separates features still to implement from bench checks.
 
 ### Further reading
 

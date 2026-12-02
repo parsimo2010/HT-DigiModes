@@ -30,6 +30,8 @@ The LibreSDR is the **reference RF source, receiver and measurement instrument**
 5. **Standard operating controls in M17.** Revision a9d2fc38 follows the selected power and normal TX timeout and exposes VOX and receive monitor. The [README TODO](../README.md#todo--m17-firmware-and-bench-verification) tracks missing features and physical verification separately. [Operating controls build](../notes/dm1701-m17-operating.md).
 6. **Normal receive through a reflector or hotspot.** The v0.1.3 fix accepts both broadcast encodings, common reflector modules and gateway replies. A saved **Hear all** setting broadens the filter without disabling CAN checking. The operator confirmed the receive fix on a DM-1701 and reported an on-air contact. Host tests cover the address and settings cases. [Bugfix build and evidence](../notes/dm1701-m17-rx-policy.md).
 
+7. **Messages and voice+data.** The operator verified incoming and outgoing M17 SMS, Codec2 1600 voice and the interlocked external PTT on build `ef8ed428`. v0.1.4 replaces per-call confirmation with an explicit accessory mode for the current power session. Repeated press-to-talk is host-tested and remains to be checked on the handset. [Release and verification](../notes/dm1701-m17-v0.1.4.md).
+
 The operator prefers short indoor, low-power on-air trials with separate stub antennas. Use a working configuration to attempt each milestone end to end. Keep the capture when a run fails and investigate the first stage that failed. Use a conducted fixture for calibrated input-level or sensitivity measurements. The detailed bring-up sections below remain references for those investigations.
 
 ### Success definitions
