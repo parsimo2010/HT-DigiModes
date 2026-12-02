@@ -9,9 +9,9 @@ Download `rfoundry_dm1701_m17_8bf22e65.bin` from the [v0.1.4 release](https://gi
 For the experimental build, choose **Install**, select **Baofeng DM-1701**, and on the **Build** step expand **Use my own firmware build** to select the **.bin**. Connect the radio powered on normally and choose **RadioFoundry** under **Current Firmware**. The browser handled update mode automatically in the tested install and produced a full backup. Keep the existing codec. Follow its instructions if it asks for manual entry.
 
 Confirm build `8bf22e65` in **Settings → My radio → About**. The operator verified messages and 1600
-voice on the preceding candidate. The new accessory session mode has passed offline checks and still
-needs a handset check. The [v0.1.3 release](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.3)
-is the operator-confirmed rollback for voice receive.
+voice on the preceding candidate and confirmed accessory PTT and external audio on v0.1.4. The
+[v0.1.3 release](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.3) is the
+operator-confirmed rollback for voice receive.
 
 ## Make your first simplex call
 
@@ -35,7 +35,7 @@ is the operator-confirmed rollback for voice receive.
 | Quick **1 Power** | The transmit power preset. It changes output power, not the M17 waveform. | Each press steps through the radio's full list of presets. The lowest side key (**SK3**) does the same. The VFO saves your selection. |
 | **TX timeout** | The maximum length of a voice transmission while you hold PTT. | Go to **Settings → Talk & listen → TX timeout**. Select the desired limit or **Off**. **Off** keeps transmitting while you hold PTT, until you let go or a normal radio protection intervenes. |
 | Quick **6 VOX** | Voice-operated transmit. When enabled, microphone audio can start a transmission without pressing PTT. | M17 VOX starts off and is independent of FM VOX. Switch it on when you want voice activation. The radio ends the transmission after the quiet tail. Use physical PTT for the initial bench check. |
-| Quick **5 TX freq** | The frequency your radio transmits on. Simplex uses the same frequency to talk and listen. A conventional repeater usually has a different input and output. | For simplex, leave the split **Off**. For a repeater, tune its output on Home and use **5 TX freq** to set its input. Split tuning is in the test build, but repeater interoperability has not been bench verified. |
+| Quick **5 TX freq** | The frequency your radio transmits on. Simplex uses the same frequency to talk and listen. A conventional repeater usually has a different input and output. | For simplex, leave the split **Off**. For a repeater, tune its output on Home and use **5 TX freq** to set its input. The operator confirmed simplex, split and repeater operation on v0.1.4. |
 
 **What plays with Hear all off.** Normal receive accepts both standard broadcast and the literal `ALL` used by some hotspots, calls addressed to your callsign, `ECHO` and `INFO` gateway replies, and recognized M17, XLX and URF reflector modules.
 
@@ -67,12 +67,16 @@ burst, not that the peer acknowledged it. The receiving app or hotspot path must
 3. Hold the accessory button to talk on an M17 channel and release it to listen. Repeat without returning
    to the menu. The radio uses the normal voice audio path. Each press honors the configured timeout
    up to 60 seconds.
-4. Before swapping cables, return to **Accessory PTT → Turn accessory PTT off**. The mode is off after
-   a reboot and disarms when USB host activity is detected.
+4. Before swapping cables, return to **Accessory PTT → Turn accessory PTT off**. USB host activity
+   also disarms the mode.
+
+**Accessory PTT resets to Off after every reboot or power cycle.** Repeat step 2 to use the accessory
+button again. This is expected and does not change your saved M17 settings.
 
 A passive programming plug can ground the same pin before the radio sees USB activity. Do not swap plugs
 with accessory mode on. If the menu still reports USB after unplugging, power-cycle before enabling.
-The handset's button still works as before. External microphone audio hasn't been qualified.
+The handset's button still works as before. The operator confirmed TX with an external microphone and
+RX with an external earbud.
 
 
 ## If you hear nothing
@@ -81,7 +85,7 @@ Check that both radios are on the intended transmit and receive frequencies, bot
 
 If DroidStar or an **ECHO** reply plays only with **SK1** held on an older build, install v0.1.3 or newer. Leave **Hear all Off** and **CAN RX check Off** for the first test. If your hotspot supports **ECHO**, try a short call to it and release SK1 before the reply starts. Then clear the transmit destination back to **All** and try a new DroidStar **3200 Voice** transmission. For an unusual destination, try **Hear all On** before another new call. For this comparison, let the firmware hear the start of the call. Unplug the programming cable when checking the speaker. [Build and test record](https://github.com/parsimo2010/HT-DigiModes/blob/main/notes/dm1701-m17-rx-policy.md)
 
-After flashing, save your M17 setup, turn the knob off and back on, and recheck the settings and mode before trying RF. Accessory PTT starts off after power-up. The [main README TODO list](https://github.com/parsimo2010/HT-DigiModes#todo--m17-firmware-and-bench-verification) separates features still to implement from bench checks.
+After flashing, save your M17 setup, turn the knob off and back on, and recheck the settings and mode before trying RF. Accessory PTT starts off after power-up. The [main README](https://github.com/parsimo2010/HT-DigiModes#todo--m17-firmware-and-bench-verification) lists the completed handset checks and the remaining RF measurements.
 
 ### Further reading
 

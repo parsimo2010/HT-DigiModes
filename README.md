@@ -4,8 +4,7 @@ A research lab to develop standalone M17 on a Baofeng DM-1701 and host-assisted 
 
 **DM-1701 M17 v0.1.4 adds two-way text messages, Codec2 1600 voice+data, and hold-to-talk accessory PTT.**
 It also includes dual watch, late voice entry, saved split memories, and the v0.1.3 WPSD and reflector receive fix.
-The operator checked those features and the earlier interlocked accessory path on a DM-1701. The new
-one-time accessory enable is host-tested and still needs a handset check.
+The operator also verified the new accessory PTT session and external audio on a DM-1701 after release.
 [Experimental v0.1.4 download](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.4) ·
 [Operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki) · [Build and test record](notes/dm1701-m17-v0.1.4.md)
 
@@ -15,29 +14,26 @@ For a first install, start with regular RadioFoundry on the DM-1701, then instal
 
 ## TODO — M17 firmware and bench verification
 
-An unchecked bench test is not a reason to hide a working control. The implementation list below is separate from features the firmware already exposes for testing.
+### Remaining RF bench work
 
-### Work still open
+- [ ] **RF and sustained operation.** Measure M17 deviation, occupied bandwidth and frequency error.
+  Follow up with calibrated TX output at each power preset, RX sensitivity, thermal behavior and
+  recovery after faded or dropped frames. [Current bench handoff](notes/next-session.md)
 
-- [ ] **M17 low-power receive.** Simple periodic RF sleep lost packets in a host model even without hardware
-  wake-up delays. Keep the receiver awake until a measured alternative can preserve short transmissions.
-- [ ] **Automatic accessory detection.** Accessory PTT works by explicit mode selection. The hardware does not
-  tell an accessory press from a programming plug grounding the same input. Turn the mode off before swapping cables.
+### Completed handset and usability checks
 
-### Features ready for bench or usability checks
+- [x] **Accessory PTT session mode.** The operator confirmed repeat calls, release, manual Off and Off
+  after a reboot. Re-enable it after each power cycle when you need it.
+- [x] **Accessory audio.** Transmitted through an external microphone and received through an external earbud.
+- [x] **Power presets.** All settings worked in use. Calibrated RF output and modulation measurements are still pending.
+- [x] **M17 voice and addressing.** Confirmed working on the handset.
+- [x] **VOX.** Confirmed working on the handset.
+- [x] **Simplex, split and repeater operation.** All three worked in use.
+- [x] **Mode and power-cycle persistence.** Mode and saved settings persisted across a power cycle.
 
-- [ ] **Accessory PTT session mode.** Enable once, leave the menu, and make two calls with the accessory
-  alone. Verify release, explicit Off, and Off after reboot.
-  [Short handset checklist](notes/dm1701-m17-v0.1.4.md#handset-checklist)
-- [ ] **Accessory audio.** The PTT contact passed on the preceding build. The external microphone and
-  speaker audio path have not been qualified. [Previous handset checks](notes/dm1701-m17-comms-candidate.md)
-- [ ] **Power and timeout.** Step through every preset with Quick **1 Power** and **SK3**. Verify that the preset persists, measure output and modulation at each level, test a configured TX timeout, and confirm that **Off** leaves voice controlled by PTT release.
-- [ ] **M17 voice and addressing.** The operator confirmed that v0.1.3 fixed the receive problem and made an on-air contact. Systematically test **ECHO**, calls to your callsign, calls to another callsign, matching and mismatched CAN, **Hear all**, and **SK1** monitor on the handset. Confirm **No M17 callsign** leaves TX off until setup. [Bugfix and test record](notes/dm1701-m17-rx-policy.md)
-- [ ] **VOX and controls during receive.** Check attack, quiet tail and manual PTT takeover. Play an incoming call while changing power or volume and confirm the audio keeps playing. Check tone prompts and volume behavior on the physical radio.
-- [ ] **Simplex, split and repeater operation.** Verify RX/TX frequencies and CAN against a real M17 repeater or another implementation, and compare uplink and downlink audio.
-- [ ] **RF and sustained operation.** Measure deviation, occupied bandwidth, receive sensitivity, frequency error, thermal behavior at each power preset and recovery after faded or dropped frames.
-- [ ] **Mode and power-cycle persistence.** From a memory channel, open Quick Settings and cycle **4 Mode** through FM, DMR, NXDN and M17. Save M17 callsign, destination, CAN, CAN RX check and Hear all, then turn the radio off and back on. Confirm the setup, mode and frequency before smoke-testing FM, DMR and NXDN.
-- [ ] **Build and recovery.** Keep reproducible checksums, document the flash and rollback path, and validate calibration after flashing new candidates.
+**Current design limits.** M17 keeps the receiver awake because periodic sleep missed packets in
+host modeling. Accessory PTT is explicitly enabled because the accessory switch and programming plug
+can ground the same input. Turn it off before swapping cables.
 
 ## Host-only quick start
 
