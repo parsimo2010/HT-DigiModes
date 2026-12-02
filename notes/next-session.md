@@ -1,7 +1,7 @@
 # Native Linux bench handoff
 
-**DM-1701 M17 v0.1.4 (`8bf22e65`) passed the operator's handset checks.** The next bench task is
-RF characterization of the released build. [Release and results](dm1701-m17-v0.1.4.md).
+**DM-1701 M17 v0.1.4 (`8bf22e65`) passed the operator's handset checks.** The first short-burst
+TX measurements are complete. [Release and results](dm1701-m17-v0.1.4.md) · [RF bench report](dm1701-m17-v0.1.4-rf.md)
 
 **DM-1701 M17 v0.1.3 (`3f24247a`) is the operator-confirmed receive fix.** The over-the-air WPSD trace exposed a literal Base40 `ALL` where v0.1.2 expected the all-ones broadcast. The published image adds both encodings, more reflector families and a saved **Hear all** switch. The operator installed the exact image, confirmed the fix and reported an on-air contact. [Bugfix build and evidence](dm1701-m17-rx-policy.md) · [Operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki)
 
@@ -11,13 +11,13 @@ RF characterization of the released build. [Release and results](dm1701-m17-v0.1
 
 The matching private image is `rfoundry_dm1701_m17_voice_codec.bin` in the directory named in `current-voice-stage` under `$(cat "$KIT/radio/m17-trace-current")`. Its SHA-256 is `b33fc5cdc82a74ac9c8cae6b83a17490294bf0312fd9925359ed1e1c9001b477`. A fresh worktree reproduced it byte for byte. The same directory contains the loader preview, write log, calibration readback, voice counters and SDR recordings. The prior data RX and TX builds and the original stock recovery kit remain available privately. [Data receiver record](dm1701-m17-rx.md) · [Original transmitter record](dm1701-m17-first-rf.md).
 
-## Next session — measure v0.1.4 RF
+## Next session — extend v0.1.4 RF measurements
 
-Start with repeatable, short M17 transmissions from the released image at the lowest preset to
-estimate deviation, 99% occupied bandwidth and carrier offset relative to the LibreSDR. Use the
-operator-agreed simplex frequency and the qualified receive-only setup below. The
-[earlier bench capture](dm1701-m17-first-rf.md) gives a comparison, not a measurement of v0.1.4.
-Absolute power and receiver sensitivity need calibrated levels. Keep the
+For modulation measurements, tune the LibreSDR 25 kHz above the handheld's channel and shift the IQ
+back in software. Do not use the centered captures to estimate eye opening or deviation. The
+[v0.1.4 bench report](dm1701-m17-v0.1.4-rf.md) records the receiver-center artifact and the offset-tuned
+baseline. Follow up with a warm-radio repeat and measure frame errors versus signal level. Absolute
+power and receiver sensitivity need calibrated levels. Keep the
 [operator-confirmed v0.1.3](dm1701-m17-rx-policy.md) for application-only rollback.
 
 Revision 67eb376f is a first-menu fallback with a fixed M17 power and the legacy voice-duration cap. The earlier 1d27b1a3 image remains the fallback with independently recorded two-way voice and data. The v0.1 modem/reflector smoke test is operator-reported and not an equivalent measurement.

@@ -16,16 +16,19 @@ For a first install, start with regular RadioFoundry on the DM-1701, then instal
 
 ### Remaining RF bench work
 
-- [ ] **RF and sustained operation.** Measure M17 deviation, occupied bandwidth and frequency error.
-  Follow up with calibrated TX output at each power preset, RX sensitivity, thermal behavior and
-  recovery after faded or dropped frames. [Current bench handoff](notes/next-session.md)
+- [ ] **RF and sustained operation.** Measure calibrated TX output at each power preset, RX sensitivity,
+  thermal behavior and recovery after faded or dropped frames. [Current bench handoff](notes/next-session.md)
+
+**Short-burst TX measurements are complete.** On v0.1.4, offset-tuned captures measured ±2.17–2.18 kHz
+outer deviation, 9.71 kHz of 99% occupied bandwidth for the full burst, and a carrier about 830 Hz
+below the LibreSDR's reference. All 36 expected data payloads decoded. [RF bench report and plots](notes/dm1701-m17-v0.1.4-rf.md)
 
 ### Completed handset and usability checks
 
 - [x] **Accessory PTT session mode.** The operator confirmed repeat calls, release, manual Off and Off
   after a reboot. Re-enable it after each power cycle when you need it.
 - [x] **Accessory audio.** Transmitted through an external microphone and received through an external earbud.
-- [x] **Power presets.** All settings worked in use. Calibrated RF output and modulation measurements are still pending.
+- [x] **Power presets.** All settings worked in use. Calibrated RF output is still pending.
 - [x] **M17 voice and addressing.** Confirmed working on the handset.
 - [x] **VOX.** Confirmed working on the handset.
 - [x] **Simplex, split and repeater operation.** All three worked in use.
