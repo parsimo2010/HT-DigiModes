@@ -8,6 +8,8 @@ The operator also verified the new accessory PTT session and external audio on a
 [Experimental v0.1.4 download](https://github.com/parsimo2010/HT-DigiModes/releases/tag/v0.1.4) ·
 [Operator guide](https://github.com/parsimo2010/HT-DigiModes/wiki) · [Build and test record](notes/dm1701-m17-v0.1.4.md)
 
+**License.** The original lab code and RadioFoundry patches are MIT. The Codec2-derived 1600 extension is LGPL-2.1-only, and the release binary statically links the separate LGPL-2.1 Codec2-mod library. The [license and notices](LICENSE.md) identify each component and link the matching release source and relink instructions.
+
 For a first install, start with regular RadioFoundry on the DM-1701, then install this release's **.bin** using the browser flasher. The tested RadioFoundry-to-M17 path started with the radio on normally and did not need a manual DFU key sequence. [RadioFoundry online flasher](https://radiofoundry.org/flash/)
 
 **Standalone M17 voice and data passed on the earlier DM-1701 bench image.** On 425.525 MHz, the unplugged handheld played an entire spoken phrase, including three digits the operator identified blind. In the reverse direction the LibreSDR received all 114 voice frames and recovered the operator’s words and digits. That image also passed the six-frame data test in both directions. Normal PTT uses the radio’s microphone. [Operating instructions and firmware build](notes/dm1701-m17-voice.md) · [Current handoff](notes/next-session.md)

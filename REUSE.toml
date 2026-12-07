@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: 2026 HT DigiModes Lab
+# SPDX-License-Identifier: MIT
+
+version = 1
+
+[[annotations]]
+path = [
+  ".gitattributes",
+  ".gitignore",
+  "AGENTS.md",
+  "LICENSE.md",
+  "README.md",
+  "ham_radio_digital_modes_development_plan.md",
+  "docs/**",
+  "experiments/.gitkeep",
+  "hardware/**",
+  "notes/**",
+  "scripts/**",
+  "src/**",
+  "templates/**",
+  "tests/**",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 HT DigiModes Lab"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = [
+  "firmware/radiofoundry/*.patch",
+  "docs/wiki/images/dm1701-m17-quick.png",
+  "docs/wiki/images/dm1701-m17-setup.png",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2026 HT DigiModes Lab", "2026 The RadioFoundry Authors"]
+SPDX-License-Identifier = "MIT"
